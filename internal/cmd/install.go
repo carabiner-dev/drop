@@ -159,8 +159,11 @@ choice without prompting:
 Installing to system locations usually requires elevated privileges: drop
 shells out to sudo, which may ask for your password.
 
-Apps already installed with %s are not installed again: run drop update to
-upgrade them or pass --force to reinstall. A forced install reuses the
+Installing the version of an app that is already installed does nothing and
+succeeds, after checking that the installed file is still the one %s
+installed; if it is missing or is another, the installation fails. When
+another version is installed it fails too: run drop update to upgrade or
+pass --force to reinstall. A forced install reuses the
 choices made the first time unless --type picks another format, in which
 case the artifact of the previous installation is removed (the package is
 uninstalled or the binary deleted) once the new one is in place:
@@ -282,6 +285,8 @@ writes the bare statement.
 					return fmt.Errorf("%w (run \"drop request %s/%s\", set %s or use %s)", err, asset.Org, asset.Repo, flagPolicyRepo, flagInsecure)
 				case errors.Is(err, drop.ErrAlreadyInstalled):
 					return fmt.Errorf("%w (run \"drop update\" to upgrade or reinstall with --force)", err)
+				case errors.Is(err, drop.ErrInstallModified):
+					return fmt.Errorf("%w (reinstall with --force)", err)
 				}
 				return fmt.Errorf("error installing: %w", err)
 			}

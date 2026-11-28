@@ -34,6 +34,14 @@ var (
 	ErrNoPlatformVariant  = errors.New("no installable variant found for the specified platform")
 	ErrInstallAborted     = errors.New("installation aborted")
 	ErrAlreadyInstalled   = errors.New("already installed")
+	// ErrInstallModified is returned when the version being installed is
+	// already recorded as installed, but the file in the system is missing
+	// or is no longer the one that was installed.
+	ErrInstallModified = errors.New("installed file does not match its installation record")
+
+	// errUpToDate ends an installation early without failing it: the
+	// version being installed is already installed.
+	errUpToDate = errors.New("already installed and up to date")
 )
 
 type Dropper struct {
@@ -165,7 +173,11 @@ func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetO
 
 	artifact, err := dropper.impl.SelectInstallArtifact(&opts, dropper.client, sysinfo, spec)
 	if err != nil {
-		if errors.Is(err, ErrAlreadyInstalled) {
+		// Installing what is already installed is not a failure
+		if errors.Is(err, errUpToDate) {
+			return nil
+		}
+		if errors.Is(err, ErrAlreadyInstalled) || errors.Is(err, ErrInstallModified) {
 			return err
 		}
 		return fmt.Errorf("unable to locate a suitable asset: %w", err)

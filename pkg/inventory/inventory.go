@@ -56,6 +56,13 @@ type Record struct {
 	// manager and the digest ties the record to the verified file.
 	Digest map[string]string `json:"digest,omitempty"`
 
+	// FileDigest captures the hashes of the file that was installed, keyed
+	// by algorithm (binaries and archives only). For a binary it is the
+	// digest of the verified artifact; for an archive, that of the file
+	// extracted from it. It is what tells if the installed file is still
+	// the one that was installed.
+	FileDigest map[string]string `json:"fileDigest,omitempty"`
+
 	// BinPath is the path where the binary was installed (binaries and
 	// archives only).
 	BinPath string `json:"binPath,omitempty"`
@@ -75,6 +82,24 @@ type Record struct {
 
 	InstalledAt time.Time `json:"installedAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// InstalledDigest returns the hashes the installed file is expected to have,
+// nil when the record does not tell: a package, whose files are the package
+// manager's, or an archive recorded before the digest of the extracted file
+// was kept. A binary recorded without it has the digest of its artifact,
+// which is the file that was installed.
+func (r *Record) InstalledDigest() map[string]string {
+	if r.BinPath == "" {
+		return nil
+	}
+	if len(r.FileDigest) > 0 {
+		return r.FileDigest
+	}
+	if r.Kind == "binary" {
+		return r.Digest
+	}
+	return nil
 }
 
 // Key returns the string keying the record in the inventory.

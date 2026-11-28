@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sirupsen/logrus"
+
 	"github.com/carabiner-dev/drop/pkg/github"
 	"github.com/carabiner-dev/drop/pkg/inventory"
 	"github.com/carabiner-dev/drop/pkg/system"
@@ -547,7 +549,7 @@ func (di *defaultImplementation) SelectInstallArtifact(
 				if err != nil {
 					return nil, err
 				}
-				if err := di.previousInstall(opts, spec, inst.GetName()); err != nil {
+				if err := di.previousInstall(opts, spec, inst.GetName(), v.GetVersion()); err != nil {
 					return nil, err
 				}
 				opts.computedFilename = v.GetName()
@@ -568,7 +570,7 @@ func (di *defaultImplementation) SelectInstallArtifact(
 		if err != nil {
 			return nil, err
 		}
-		if err := di.previousInstall(opts, spec, installableName(artifact)); err != nil {
+		if err := di.previousInstall(opts, spec, installableName(artifact), plain.GetVersion()); err != nil {
 			return nil, err
 		}
 		opts.computedFilename = plain.GetName()
@@ -577,7 +579,7 @@ func (di *defaultImplementation) SelectInstallArtifact(
 
 	// Check the inventory before choosing: an app that is already
 	// installed is only reinstalled on request, reusing its choices.
-	if err := di.previousInstall(opts, spec, inst.GetName()); err != nil {
+	if err := di.previousInstall(opts, spec, inst.GetName(), inst.GetVersion()); err != nil {
 		return nil, err
 	}
 
@@ -735,6 +737,20 @@ func (di *defaultImplementation) RecordInstall(
 		record.PackageFormat = artifact.PackageFormat
 	}
 
+	// Hash the file as it landed in the system: it is what a later install
+	// of the same version checks. For an archive it is not the artifact
+	// that was verified but the file extracted from it.
+	// A file that cannot be read is recorded without it: a later install
+	// then has nothing to check it against, and says so.
+	if record.BinPath != "" {
+		installed, err := fileDigest(record.BinPath)
+		if err != nil {
+			logrus.Debugf("not recording the digest of %s: %v", record.BinPath, err)
+		} else {
+			record.FileDigest = map[string]string{"sha256": installed}
+		}
+	}
+
 	inv.Add(record)
 	if err := inv.Save(); err != nil {
 		return fmt.Errorf("saving install inventory: %w", err)
@@ -758,8 +774,10 @@ func (di *defaultImplementation) openInventory() (*inventory.Inventory, error) {
 }
 
 // previousInstall looks up the inventory record of the app about to be
-// installed and applies it to the options (see applyPreviousInstall).
-func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.RepoDataProvider, name string) error {
+// installed, at the version the release resolved to, and applies it to the
+// options (see applyPreviousInstall). When that version is already installed
+// it tells the listener and answers errUpToDate.
+func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.RepoDataProvider, name, version string) error {
 	inv, err := di.openInventory()
 	if err != nil {
 		return err
@@ -767,21 +785,66 @@ func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.R
 	key := (&inventory.Record{
 		Host: spec.GetHost(), Org: spec.GetOrg(), Repo: spec.GetRepo(), Name: name,
 	}).Key()
-	return applyPreviousInstall(opts, inv.Get(key))
+	record := inv.Get(key)
+	err = applyPreviousInstall(opts, record, version)
+	if !errors.Is(err, errUpToDate) {
+		return err
+	}
+
+	reason := fmt.Sprintf("%s %s is already installed", record.Name, record.Version)
+	checked := record.InstalledDigest() != nil
+	if checked {
+		reason += fmt.Sprintf(" and %s is the file that was installed", record.BinPath)
+	} else {
+		reason += ", not checked: its installation record has no digest of an installed file"
+	}
+	if opts.Listener != nil {
+		opts.Listener.HandleEvent(&Event{
+			Object: EventObjectInstall, Verb: EventVerbSkipped,
+			Data: map[string]string{
+				"reason":    reason,
+				dataKeyName: record.Name,
+				"version":   record.Version,
+				"checked":   strconv.FormatBool(checked),
+			},
+		})
+	}
+	return err
 }
 
 // applyPreviousInstall handles the inventory record of an app that is being
-// installed again. Unless reinstalling was requested, an existing record is
-// an error. When it was, the record is kept to clean up after the new
-// installation and its choices (artifact kind and archive entry) become the
-// defaults, so the app is reinstalled the way it was unless the caller
+// installed again, at the given version.
+//
+// Unless reinstalling was requested, what happens depends on what is
+// recorded as installed:
+//
+//   - Another version: ErrAlreadyInstalled. Upgrading is not what install
+//     does.
+//   - The same version, and the installed file is the one that was
+//     installed: errUpToDate, there is nothing to do.
+//   - The same version, and the file is missing or is another:
+//     ErrInstallModified. Something changed it, which is for the user to
+//     look at and not for an install to paper over.
+//   - The same version, and the record has nothing to check the file
+//     against (a package, or an archive recorded before the digest of the
+//     extracted file was kept): errUpToDate as well.
+//
+// When reinstalling was requested, the record is kept to clean up after the
+// new installation and its choices (artifact kind and archive entry) become
+// the defaults, so the app is reinstalled the way it was unless the caller
 // picked another type.
-func applyPreviousInstall(opts *GetOptions, record *inventory.Record) error {
+func applyPreviousInstall(opts *GetOptions, record *inventory.Record, version string) error {
 	if record == nil {
 		return nil
 	}
 	if !opts.Reinstall {
-		return fmt.Errorf("%s %s is %w", record.Name, record.Version, ErrAlreadyInstalled)
+		if version == "" || record.Version != version {
+			return fmt.Errorf("%s %s is %w", record.Name, record.Version, ErrAlreadyInstalled)
+		}
+		if err := checkInstalled(record); err != nil {
+			return err
+		}
+		return errUpToDate
 	}
 	opts.previous = record
 	if opts.DownloadType != "" {
@@ -797,6 +860,33 @@ func applyPreviousInstall(opts *GetOptions, record *inventory.Record) error {
 		if opts.ArchiveEntry == "" {
 			opts.ArchiveEntry = record.ArchiveEntry
 		}
+	}
+	return nil
+}
+
+// checkInstalled checks the file a record says is installed against the
+// digest the record keeps of it. A record with nothing to check against
+// passes.
+func checkInstalled(record *inventory.Record) error {
+	expected := record.InstalledDigest()["sha256"]
+	if expected == "" {
+		return nil
+	}
+	actual, err := fileDigest(record.BinPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf(
+				"%s %s is recorded as installed but %s is missing: %w",
+				record.Name, record.Version, record.BinPath, ErrInstallModified,
+			)
+		}
+		return fmt.Errorf("checking installed %s: %w", record.Name, err)
+	}
+	if actual != expected {
+		return fmt.Errorf(
+			"%s %s is installed but %s is not the file that was installed: %w",
+			record.Name, record.Version, record.BinPath, ErrInstallModified,
+		)
 	}
 	return nil
 }

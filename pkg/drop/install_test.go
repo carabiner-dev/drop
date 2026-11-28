@@ -813,7 +813,7 @@ func TestApplyPreviousInstall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			opts := tc.opts
-			err := applyPreviousInstall(&opts, tc.record)
+			err := applyPreviousInstall(&opts, tc.record, "v2.0.0")
 			if tc.expectErr != nil {
 				require.ErrorIs(t, err, tc.expectErr)
 				require.ErrorContains(t, err, "drop v1.0.0 is already installed")
@@ -1097,4 +1097,288 @@ func TestCopyFileReplacesExisting(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Len(t, entries, 2, "only src and dst remain")
+}
+
+// The version the tests below record as installed, another one, and the
+// entry of an archive an installed file was extracted from.
+const (
+	installedVersion = "v1.0.0"
+	otherVersion     = "v2.0.0"
+	installedEntry   = "drop-1.0/bin/drop"
+	installedHost    = "github.com"
+)
+
+// The record keeps the digest of the file as it landed in the system. For an
+// archive that is the file extracted from it, not the archive that was
+// verified.
+func TestRecordInstallFileDigest(t *testing.T) {
+	t.Parallel()
+	asset := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName, Version: "v0.1.0", Name: testBinFile}
+	digest := func(data string) string {
+		sum := sha256.Sum256([]byte(data))
+		return hex.EncodeToString(sum[:])
+	}
+
+	for _, tc := range []struct {
+		name      string
+		artifact  *InstallArtifact
+		installed string
+	}{
+		{"binary", &InstallArtifact{Kind: ArtifactBinary, Asset: asset, InstallName: testAppName}, "the artifact"},
+		{
+			"archive", &InstallArtifact{
+				Kind: ArtifactArchive, Asset: asset, InstallName: testAppName, ArchiveEntry: installedEntry,
+			}, "the file extracted from it",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			downloaded := filepath.Join(t.TempDir(), testBinFile)
+			require.NoError(t, os.WriteFile(downloaded, []byte("the artifact"), 0o600))
+			binDir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(binDir, testAppName), []byte(tc.installed), 0o700)) //nolint:gosec // an installed binary
+
+			invPath := filepath.Join(t.TempDir(), "installed.json")
+			di := &defaultImplementation{inventoryPath: invPath}
+			require.NoError(t, di.RecordInstall(&GetOptions{BinDir: binDir}, tc.artifact, downloaded, true))
+
+			inv, err := inventory.OpenFile(invPath)
+			require.NoError(t, err)
+			record := inv.Get("github.com/carabiner-dev/drop#drop")
+			require.NotNil(t, record)
+			require.Equal(t, map[string]string{algoSHA256: digest("the artifact")}, record.Digest)
+			require.Equal(t, map[string]string{algoSHA256: digest(tc.installed)}, record.FileDigest)
+			require.Equal(t, record.FileDigest, record.InstalledDigest())
+		})
+	}
+}
+
+// Installing what is already installed: see applyPreviousInstall.
+func TestApplyPreviousInstallSameVersion(t *testing.T) {
+	t.Parallel()
+	installed := []byte("the file that was installed")
+	sum := sha256.Sum256(installed)
+	digest := map[string]string{algoSHA256: hex.EncodeToString(sum[:])}
+
+	// file writes a file to check a record against and returns its path
+	file := func(t *testing.T, data []byte) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), testAppName)
+		require.NoError(t, os.WriteFile(path, data, 0o700)) //nolint:gosec // an installed binary
+		return path
+	}
+
+	for _, tc := range []struct {
+		name      string
+		record    func(t *testing.T) *inventory.Record
+		version   string
+		expectErr error
+		message   string
+	}{
+		{
+			name: "intact",
+			record: func(t *testing.T) *inventory.Record {
+				t.Helper()
+				return &inventory.Record{Kind: string(ArtifactBinary), BinPath: file(t, installed), FileDigest: digest}
+			},
+			version: installedVersion, expectErr: errUpToDate,
+		},
+		{
+			name: "modified",
+			record: func(t *testing.T) *inventory.Record {
+				t.Helper()
+				return &inventory.Record{Kind: string(ArtifactBinary), BinPath: file(t, []byte("something else")), FileDigest: digest}
+			},
+			version: installedVersion, expectErr: ErrInstallModified, message: "is not the file that was installed",
+		},
+		{
+			name: "missing",
+			record: func(t *testing.T) *inventory.Record {
+				t.Helper()
+				return &inventory.Record{
+					Kind: string(ArtifactBinary), BinPath: filepath.Join(t.TempDir(), "gone"), FileDigest: digest,
+				}
+			},
+			version: installedVersion, expectErr: ErrInstallModified, message: "is missing",
+		},
+		{
+			// A binary recorded before the digest of the installed file
+			// was kept is checked against the digest of its artifact.
+			name: "binary-recorded-without-file-digest",
+			record: func(t *testing.T) *inventory.Record {
+				t.Helper()
+				return &inventory.Record{Kind: string(ArtifactBinary), BinPath: file(t, []byte("something else")), Digest: digest}
+			},
+			version: installedVersion, expectErr: ErrInstallModified,
+		},
+		{
+			// An archive recorded then has the digest of the archive only:
+			// there is nothing to check the extracted file against.
+			name: "archive-recorded-without-file-digest",
+			record: func(t *testing.T) *inventory.Record {
+				t.Helper()
+				return &inventory.Record{Kind: string(ArtifactArchive), BinPath: file(t, []byte("anything")), Digest: digest}
+			},
+			version: installedVersion, expectErr: errUpToDate,
+		},
+		{
+			name: "package",
+			record: func(*testing.T) *inventory.Record {
+				return &inventory.Record{Kind: string(ArtifactPackage), PackageFormat: system.PackageRPM, Digest: digest}
+			},
+			version: installedVersion, expectErr: errUpToDate,
+		},
+		{
+			// Another version is not checked at all: installing does not upgrade
+			name: "another-version",
+			record: func(t *testing.T) *inventory.Record {
+				t.Helper()
+				return &inventory.Record{Kind: string(ArtifactBinary), BinPath: filepath.Join(t.TempDir(), "gone"), FileDigest: digest}
+			},
+			version: otherVersion, expectErr: ErrAlreadyInstalled,
+		},
+		{
+			name: "version-unknown",
+			record: func(t *testing.T) *inventory.Record {
+				t.Helper()
+				return &inventory.Record{Kind: string(ArtifactBinary), BinPath: file(t, installed), FileDigest: digest}
+			},
+			version: "", expectErr: ErrAlreadyInstalled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			record := tc.record(t)
+			record.Name, record.Version = testAppName, installedVersion
+			opts := GetOptions{}
+			err := applyPreviousInstall(&opts, record, tc.version)
+			require.ErrorIs(t, err, tc.expectErr)
+			if tc.message != "" {
+				require.ErrorContains(t, err, tc.message)
+			}
+			require.Nil(t, opts.previous)
+
+			// Reinstalling on request does not look at what is installed
+			opts = GetOptions{Reinstall: true}
+			require.NoError(t, applyPreviousInstall(&opts, record, tc.version))
+			require.Equal(t, record, opts.previous)
+		})
+	}
+}
+
+// recordingListener keeps the events it is told about.
+type recordingListener struct{ events []*Event }
+
+func (l *recordingListener) HandleEvent(e *Event) { l.events = append(l.events, e) }
+
+// When the version being installed is already installed the listener is
+// told, and whether the installed file was checked.
+func TestPreviousInstallUpToDate(t *testing.T) {
+	t.Parallel()
+	installed := []byte("the file that was installed")
+	sum := sha256.Sum256(installed)
+	spec := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName}
+
+	for _, tc := range []struct {
+		name    string
+		record  func(path string) *inventory.Record
+		checked string
+		reason  string
+	}{
+		{
+			name: "checked",
+			record: func(path string) *inventory.Record {
+				return &inventory.Record{
+					Kind: string(ArtifactBinary), BinPath: path,
+					FileDigest: map[string]string{algoSHA256: hex.EncodeToString(sum[:])},
+				}
+			},
+			checked: "true", reason: "is the file that was installed",
+		},
+		{
+			name: "not-checked",
+			record: func(string) *inventory.Record {
+				return &inventory.Record{Kind: string(ArtifactPackage), PackageFormat: system.PackageRPM}
+			},
+			checked: "false", reason: "not checked",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), testAppName)
+			require.NoError(t, os.WriteFile(path, installed, 0o700)) //nolint:gosec // an installed binary
+
+			invPath := filepath.Join(t.TempDir(), "installed.json")
+			inv, err := inventory.OpenFile(invPath)
+			require.NoError(t, err)
+			record := tc.record(path)
+			record.Host, record.Org, record.Repo = spec.Host, spec.Org, spec.Repo
+			record.Name, record.Version = testAppName, installedVersion
+			inv.Add(record)
+			require.NoError(t, inv.Save())
+
+			di := &defaultImplementation{inventoryPath: invPath}
+			listener := &recordingListener{}
+			opts := &GetOptions{}
+			opts.Listener = listener
+			err = di.previousInstall(opts, spec, testAppName, installedVersion)
+			require.ErrorIs(t, err, errUpToDate)
+			require.Len(t, listener.events, 1)
+			event := listener.events[0]
+			require.Equal(t, EventObjectInstall, event.Object)
+			require.Equal(t, EventVerbSkipped, event.Verb)
+			require.Equal(t, tc.checked, event.GetDataField("checked"))
+			require.Contains(t, event.GetDataField("reason"), "drop v1.0.0 is already installed")
+			require.Contains(t, event.GetDataField("reason"), tc.reason)
+
+			// Another version says nothing to the listener: it is an error
+			listener = &recordingListener{}
+			opts = &GetOptions{}
+			opts.Listener = listener
+			err = di.previousInstall(opts, spec, testAppName, otherVersion)
+			require.ErrorIs(t, err, ErrAlreadyInstalled)
+			require.Empty(t, listener.events)
+		})
+	}
+}
+
+// selectOnly is an installer that only gets as far as selecting what to
+// install: anything after that panics on the nil implementation it embeds.
+type selectOnly struct {
+	installerImplementation
+	err error
+}
+
+func (*selectOnly) GetSystemInfo(*Options) (*system.Info, error) { return &system.Info{}, nil }
+
+func (s *selectOnly) SelectInstallArtifact(*GetOptions, *github.Client, *system.Info, github.AssetDataProvider) (*InstallArtifact, error) {
+	return nil, s.err
+}
+
+// Installing what is already installed succeeds without doing anything: no
+// policy is fetched, nothing is downloaded. Finding another version, or a
+// file that is no longer the one installed, fails.
+func TestInstallAlreadyInstalled(t *testing.T) {
+	t.Parallel()
+	spec := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName}
+	for _, tc := range []struct {
+		name   string
+		found  error
+		expect error
+	}{
+		{"up-to-date", errUpToDate, nil},
+		{"another-version", ErrAlreadyInstalled, ErrAlreadyInstalled},
+		{"modified", ErrInstallModified, ErrInstallModified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dropper := &Dropper{impl: &selectOnly{err: tc.found}}
+			err := dropper.Install(spec)
+			if tc.expect == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tc.expect)
+		})
+	}
 }
