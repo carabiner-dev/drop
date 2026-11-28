@@ -50,6 +50,12 @@ type Record struct {
 	// Asset is the exact release asset that was downloaded.
 	Asset string `json:"asset"`
 
+	// OS and Arch are the platform of the asset, when the release tells.
+	// The policies an asset is verified with can read them, so verifying
+	// it again takes them.
+	OS   string `json:"os,omitempty"`
+	Arch string `json:"arch,omitempty"`
+
 	// Digest captures the hashes of the verified artifact, keyed by
 	// algorithm. For binaries it can be checked against the installed
 	// file, for packages integrity checks are delegated to the package

@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	papi "github.com/policylabs/policy/api/v1"
 
 	"github.com/carabiner-dev/drop/pkg/github"
+	"github.com/carabiner-dev/drop/pkg/inventory"
 )
 
 // Policies live in the organization's .github repository, under
@@ -150,6 +152,77 @@ func (dropper *Dropper) Get(spec github.AssetDataProvider, funcs ...FuncGetOptio
 	return nil
 }
 
+// verifyInstalled handles installing a version of an app that is already
+// installed, once its installed file was found to be the one that was
+// installed: the artifact is verified again, and nothing is installed.
+//
+// The policies are fetched as for an installation, from where they are
+// published: they say who is trusted to have signed the evidence, which is
+// not for the local record to tell. The evidence is the one kept with the
+// installation, so nothing is downloaded from the release. An artifact that
+// no longer passes fails the install: the policies changed their mind about
+// it, or what was kept is not what was verified.
+//
+// An installation that kept no verification results (made without
+// verifying, or recorded before they were kept) has nothing to verify
+// again, and neither has one being installed without verification.
+func (dropper *Dropper) verifyInstalled(opts *GetOptions, record *inventory.Record) error {
+	installed := fmt.Sprintf("%s %s is already installed", record.Name, record.Version)
+	checked := record.InstalledDigest() != nil
+	if checked {
+		installed += fmt.Sprintf(", %s is the file that was installed", record.BinPath)
+	} else {
+		installed += ", the installed files were not checked (its record has no digest of them)"
+	}
+	done := func(verified bool, note string) error {
+		opts.Listener.HandleEvent(&Event{
+			Object: EventObjectInstall, Verb: EventVerbSkipped,
+			Data: map[string]string{
+				"reason":    installed + note,
+				dataKeyName: record.Name,
+				"version":   record.Version,
+				"checked":   strconv.FormatBool(checked),
+				"verified":  strconv.FormatBool(verified),
+			},
+		})
+		return nil
+	}
+
+	if opts.SkipVerification {
+		return done(false, "; not verified again, as verification is disabled")
+	}
+	if record.Verification == nil {
+		return done(false, "; not verified again, as no verification results were kept with it")
+	}
+
+	asset := recordAsset(record)
+	policies, err := dropper.impl.FetchPolicies(&dropper.Options, asset)
+	if err != nil {
+		return fmt.Errorf("finding asset polcies: %w", err)
+	}
+	if len(policies) == 0 {
+		return ErrNoPolicyAvailable
+	}
+
+	ok, _, err := dropper.impl.VerifyInstalled(&dropper.Options, policies, record)
+	if err != nil && !errors.Is(err, ErrNoPolicyApplies) {
+		if errors.Is(err, ErrInstallModified) {
+			return err
+		}
+		return fmt.Errorf("error verifying %s again: %w", record.Name, err)
+	}
+	if !ok {
+		if errors.Is(err, ErrNoPolicyApplies) {
+			return ErrNoPolicyApplies
+		}
+		return fmt.Errorf(
+			"%s %s is installed but does not pass verification any more: %w",
+			record.Name, record.Version, ErrVerificationFailed,
+		)
+	}
+	return done(true, " and it passed verification again")
+}
+
 // Install downloads, verifies and installs an artifact from a release
 func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetOption) error {
 	opts := defaultGetOptions
@@ -173,7 +246,12 @@ func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetO
 
 	artifact, err := dropper.impl.SelectInstallArtifact(&opts, dropper.client, sysinfo, spec)
 	if err != nil {
-		// Installing what is already installed is not a failure
+		// Installing what is already installed is not a failure, as long
+		// as what is installed still verifies.
+		var installed *installedError
+		if errors.As(err, &installed) {
+			return dropper.verifyInstalled(&opts, installed.record)
+		}
 		if errors.Is(err, errUpToDate) {
 			return nil
 		}

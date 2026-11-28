@@ -728,6 +728,8 @@ func (di *defaultImplementation) RecordInstall(
 		Version:  artifact.Asset.GetVersion(),
 		Kind:     string(artifact.Kind),
 		Asset:    artifact.Asset.GetName(),
+		OS:       assetPlatform(artifact.Asset).os,
+		Arch:     assetPlatform(artifact.Asset).arch,
 		Digest:   map[string]string{algorithmSHA256: digest},
 		Verified: kept != nil,
 	}
@@ -773,6 +775,18 @@ func (di *defaultImplementation) RecordInstall(
 		return fmt.Errorf("saving install inventory: %w", err)
 	}
 	return nil
+}
+
+// platform is the operating system and architecture of a release asset.
+type platform struct{ os, arch string }
+
+// assetPlatform returns the platform of an asset, empty when the release
+// does not tell.
+func assetPlatform(asset github.AssetDataProvider) platform {
+	if a, ok := asset.(*github.Asset); ok && a != nil {
+		return platform{os: a.Os, arch: a.Arch}
+	}
+	return platform{}
 }
 
 // algorithmSHA256 keys the digests the inventory records.
@@ -929,10 +943,21 @@ func (di *defaultImplementation) openInventory() (*inventory.Inventory, error) {
 	return inv, nil
 }
 
+// installedError is how selecting what to install ends when the version
+// being installed is already installed and the installed file is the one
+// that was installed. It carries the record of that installation, for the
+// caller to verify it again (see Dropper.verifyInstalled). It is errUpToDate.
+type installedError struct {
+	record *inventory.Record
+}
+
+func (e *installedError) Error() string { return errUpToDate.Error() }
+func (e *installedError) Unwrap() error { return errUpToDate }
+
 // previousInstall looks up the inventory record of the app about to be
 // installed, at the version the release resolved to, and applies it to the
 // options (see applyPreviousInstall). When that version is already installed
-// it tells the listener and answers errUpToDate.
+// it answers an installedError with the record.
 func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.RepoDataProvider, name, version string) error {
 	inv, err := di.openInventory()
 	if err != nil {
@@ -943,27 +968,8 @@ func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.R
 	}).Key()
 	record := inv.Get(key)
 	err = applyPreviousInstall(opts, record, version)
-	if !errors.Is(err, errUpToDate) {
-		return err
-	}
-
-	reason := fmt.Sprintf("%s %s is already installed", record.Name, record.Version)
-	checked := record.InstalledDigest() != nil
-	if checked {
-		reason += fmt.Sprintf(" and %s is the file that was installed", record.BinPath)
-	} else {
-		reason += ", not checked: its installation record has no digest of an installed file"
-	}
-	if opts.Listener != nil {
-		opts.Listener.HandleEvent(&Event{
-			Object: EventObjectInstall, Verb: EventVerbSkipped,
-			Data: map[string]string{
-				"reason":    reason,
-				dataKeyName: record.Name,
-				"version":   record.Version,
-				"checked":   strconv.FormatBool(checked),
-			},
-		})
+	if errors.Is(err, errUpToDate) {
+		return &installedError{record: record}
 	}
 	return err
 }

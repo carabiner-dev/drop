@@ -1279,75 +1279,40 @@ type recordingListener struct{ events []*Event }
 
 func (l *recordingListener) HandleEvent(e *Event) { l.events = append(l.events, e) }
 
-// When the version being installed is already installed the listener is
-// told, and whether the installed file was checked.
+// When the version being installed is already installed and its file is the
+// one that was installed, selecting what to install ends with the record of
+// that installation, for the caller to verify it again.
 func TestPreviousInstallUpToDate(t *testing.T) {
 	t.Parallel()
 	installed := []byte("the file that was installed")
 	sum := sha256.Sum256(installed)
 	spec := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName}
 
-	for _, tc := range []struct {
-		name    string
-		record  func(path string) *inventory.Record
-		checked string
-		reason  string
-	}{
-		{
-			name: "checked",
-			record: func(path string) *inventory.Record {
-				return &inventory.Record{
-					Kind: string(ArtifactBinary), BinPath: path,
-					FileDigest: map[string]string{algoSHA256: hex.EncodeToString(sum[:])},
-				}
-			},
-			checked: "true", reason: "is the file that was installed",
-		},
-		{
-			name: "not-checked",
-			record: func(string) *inventory.Record {
-				return &inventory.Record{Kind: string(ArtifactPackage), PackageFormat: system.PackageRPM}
-			},
-			checked: "false", reason: "not checked",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			path := filepath.Join(t.TempDir(), testAppName)
-			require.NoError(t, os.WriteFile(path, installed, 0o700)) //nolint:gosec // an installed binary
+	path := filepath.Join(t.TempDir(), testAppName)
+	require.NoError(t, os.WriteFile(path, installed, 0o700)) //nolint:gosec // an installed binary
 
-			invPath := filepath.Join(t.TempDir(), "installed.json")
-			inv, err := inventory.OpenFile(invPath)
-			require.NoError(t, err)
-			record := tc.record(path)
-			record.Host, record.Org, record.Repo = spec.Host, spec.Org, spec.Repo
-			record.Name, record.Version = testAppName, installedVersion
-			inv.Add(record)
-			require.NoError(t, inv.Save())
+	invPath := filepath.Join(t.TempDir(), "installed.json")
+	inv, err := inventory.OpenFile(invPath)
+	require.NoError(t, err)
+	inv.Add(&inventory.Record{
+		Host: spec.Host, Org: spec.Org, Repo: spec.Repo, Name: testAppName, Version: installedVersion,
+		Kind: string(ArtifactBinary), BinPath: path,
+		FileDigest: map[string]string{algoSHA256: hex.EncodeToString(sum[:])},
+	})
+	require.NoError(t, inv.Save())
 
-			di := &defaultImplementation{inventoryPath: invPath}
-			listener := &recordingListener{}
-			opts := &GetOptions{}
-			opts.Listener = listener
-			err = di.previousInstall(opts, spec, testAppName, installedVersion)
-			require.ErrorIs(t, err, errUpToDate)
-			require.Len(t, listener.events, 1)
-			event := listener.events[0]
-			require.Equal(t, EventObjectInstall, event.Object)
-			require.Equal(t, EventVerbSkipped, event.Verb)
-			require.Equal(t, tc.checked, event.GetDataField("checked"))
-			require.Contains(t, event.GetDataField("reason"), "drop v1.0.0 is already installed")
-			require.Contains(t, event.GetDataField("reason"), tc.reason)
+	di := &defaultImplementation{inventoryPath: invPath}
+	err = di.previousInstall(&GetOptions{}, spec, testAppName, installedVersion)
+	require.ErrorIs(t, err, errUpToDate)
+	var found *installedError
+	require.ErrorAs(t, err, &found)
+	require.Equal(t, testAppName, found.record.Name)
+	require.Equal(t, path, found.record.BinPath)
 
-			// Another version says nothing to the listener: it is an error
-			listener = &recordingListener{}
-			opts = &GetOptions{}
-			opts.Listener = listener
-			err = di.previousInstall(opts, spec, testAppName, otherVersion)
-			require.ErrorIs(t, err, ErrAlreadyInstalled)
-			require.Empty(t, listener.events)
-		})
-	}
+	// Another version is not that
+	err = di.previousInstall(&GetOptions{}, spec, testAppName, otherVersion)
+	require.ErrorIs(t, err, ErrAlreadyInstalled)
+	require.NotErrorIs(t, err, errUpToDate)
 }
 
 // selectOnly is an installer that only gets as far as selecting what to
@@ -1667,5 +1632,130 @@ func TestPathSegment(t *testing.T) {
 		testAppName: testAppName, "a/b": "a_b", `a\b`: "a_b", "c:d": "c_d", "": "_", ".": "_", "..": "_",
 	} {
 		require.Equal(t, expect, pathSegment(name), name)
+	}
+}
+
+// installedOnly is an installer that finds the version being installed
+// already installed and verifies it again as it is told to. Any other step
+// panics on the nil implementation it embeds.
+type installedOnly struct {
+	installerImplementation
+	record   *inventory.Record
+	policies []*papi.PolicySet
+	ok       bool
+	err      error
+	calls    []string
+}
+
+func (*installedOnly) GetSystemInfo(*Options) (*system.Info, error) { return &system.Info{}, nil }
+
+func (i *installedOnly) SelectInstallArtifact(*GetOptions, *github.Client, *system.Info, github.AssetDataProvider) (*InstallArtifact, error) {
+	return nil, &installedError{record: i.record}
+}
+
+func (i *installedOnly) FetchPolicies(_ *Options, asset github.AssetDataProvider) ([]*papi.PolicySet, error) {
+	i.calls = append(i.calls, "policies:"+asset.GetRepo()+"@"+asset.GetVersion())
+	return i.policies, nil
+}
+
+func (i *installedOnly) VerifyInstalled(*Options, []*papi.PolicySet, *inventory.Record) (bool, *papi.ResultSet, error) {
+	i.calls = append(i.calls, stepVerify)
+	return i.ok, nil, i.err
+}
+
+// Installing the version that is already installed verifies it again with
+// the policies as they are published now, and installs nothing. It fails
+// when the artifact no longer passes.
+func TestInstallVerifiesInstalledAgain(t *testing.T) {
+	t.Parallel()
+	spec := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName}
+	record := func(kept bool) *inventory.Record {
+		r := &inventory.Record{
+			Host: installedHost, Org: testOrg, Repo: testAppName, Name: testAppName, Version: installedVersion,
+			Kind: string(ArtifactPackage),
+		}
+		if kept {
+			r.Verification = &inventory.Verification{Path: "verifications/x.intoto.json"}
+		}
+		return r
+	}
+	policies := []*papi.PolicySet{{}}
+	fetched := "policies:" + testAppName + "@" + installedVersion
+
+	for _, tc := range []struct {
+		name     string
+		impl     *installedOnly
+		insecure bool
+		calls    []string
+		expect   error
+		verified string
+		reason   string
+	}{
+		{
+			name:  "passes-again",
+			impl:  &installedOnly{record: record(true), policies: policies, ok: true},
+			calls: []string{fetched, stepVerify}, verified: "true", reason: "passed verification again",
+		},
+		{
+			name:  "fails-now",
+			impl:  &installedOnly{record: record(true), policies: policies, ok: false},
+			calls: []string{fetched, stepVerify}, expect: ErrVerificationFailed,
+		},
+		{
+			name:  "no-policy-applies-now",
+			impl:  &installedOnly{record: record(true), policies: policies, ok: false, err: ErrNoPolicyApplies},
+			calls: []string{fetched, stepVerify}, expect: ErrNoPolicyApplies,
+		},
+		{
+			name:  "no-policies-published-now",
+			impl:  &installedOnly{record: record(true)},
+			calls: []string{fetched}, expect: ErrNoPolicyAvailable,
+		},
+		{
+			name:  "kept-results-changed",
+			impl:  &installedOnly{record: record(true), policies: policies, err: ErrInstallModified},
+			calls: []string{fetched, stepVerify}, expect: ErrInstallModified,
+		},
+		{
+			name:  "verification-breaks",
+			impl:  &installedOnly{record: record(true), policies: policies, err: errStep},
+			calls: []string{fetched, stepVerify}, expect: errStep,
+		},
+		{
+			// Nothing was kept to verify it on: no policy is even fetched
+			name:     "nothing-kept",
+			impl:     &installedOnly{record: record(false), policies: policies, ok: true},
+			verified: "false", reason: "no verification results were kept",
+		},
+		{
+			name: "verification-disabled",
+			impl: &installedOnly{record: record(true), policies: policies, ok: true}, insecure: true,
+			verified: "false", reason: "verification is disabled",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			listener := &recordingListener{}
+			dropper := &Dropper{impl: tc.impl}
+			dropper.Options.Listener = listener
+			err := dropper.Install(spec, func(o *GetOptions) error {
+				o.SkipVerification = tc.insecure
+				return nil
+			})
+			require.Equal(t, tc.calls, tc.impl.calls)
+			if tc.expect != nil {
+				require.ErrorIs(t, err, tc.expect)
+				require.Empty(t, listener.events, "a failure is not reported as nothing to do")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, listener.events, 1)
+			event := listener.events[0]
+			require.Equal(t, EventObjectInstall, event.Object)
+			require.Equal(t, EventVerbSkipped, event.Verb)
+			require.Equal(t, tc.verified, event.GetDataField("verified"))
+			require.Contains(t, event.GetDataField("reason"), "drop "+installedVersion+" is already installed")
+			require.Contains(t, event.GetDataField("reason"), tc.reason)
+		})
 	}
 }

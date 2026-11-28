@@ -23,13 +23,16 @@ import (
 	"github.com/policylabs/ampel/pkg/verifier"
 	"github.com/policylabs/attestation"
 	"github.com/policylabs/collector"
+	"github.com/policylabs/collector/envelope"
 	fscollector "github.com/policylabs/collector/repository/filesystem"
 	gitcollector "github.com/policylabs/collector/repository/git"
 	"github.com/policylabs/collector/repository/release"
 	"github.com/policylabs/policy"
 	papi "github.com/policylabs/policy/api/v1"
+	"github.com/policylabs/policy/repository/results"
 	"github.com/policylabs/predicates"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	util "sigs.k8s.io/release-utils/helpers"
 	"sigs.k8s.io/release-utils/http"
@@ -66,6 +69,10 @@ type installerImplementation interface {
 
 	// VerifyAsset verifies that a file complioes with a set of policies
 	VerifyAsset(*Options, []*papi.PolicySet, github.AssetDataProvider, string) (bool, *papi.ResultSet, error)
+
+	// VerifyInstalled verifies again, with a set of policies, the artifact
+	// of an installation, on the evidence kept with its record.
+	VerifyInstalled(*Options, []*papi.PolicySet, *inventory.Record) (bool, *papi.ResultSet, error)
 
 	// AttestResults writes an attestation of a verification of the named
 	// app's asset and returns the path of the file.
@@ -615,14 +622,8 @@ func releaseContext(asset github.AssetDataProvider) acontext.MapAnyProvider {
 func (di *defaultImplementation) VerifyAsset(
 	opts *Options, policies []*papi.PolicySet, asset github.AssetDataProvider, filePath string,
 ) (bool, *papi.ResultSet, error) {
-	// Create a verifier, for now we will only support attestations
-	// published along the artifact (as GitHub assets):
-
-	opts.Listener.HandleEvent(
-		&Event{Object: EventObjectVerification, Verb: EventVerbRunning},
-	)
-
-	// Create the collector
+	// For now we only support attestations published along the artifact
+	// (as GitHub assets):
 	clctr, err := release.New(
 		release.WithRepo(asset.GetRepoURL()),
 		release.WithTag(asset.GetVersion()),
@@ -631,16 +632,115 @@ func (di *defaultImplementation) VerifyAsset(
 		return false, nil, fmt.Errorf("unable to create release attestation collector")
 	}
 
-	// Create the new ampel verifier
-	vrfr, err := verifier.New(verifier.WithCollector(clctr))
-	if err != nil {
-		return false, nil, fmt.Errorf("creating new AMPEL verifier: %w", err)
-	}
-
 	// Generate the subject resource descriptor from the file
 	subject, err := assetSubject(asset, filePath)
 	if err != nil {
 		return false, nil, err
+	}
+	return verifySubject(opts, policies, asset, subject, clctr)
+}
+
+// VerifyInstalled verifies again the artifact of an installation, with the
+// policies handed to it, on the evidence kept with the installation's
+// record instead of the one published with the release.
+//
+// The policies are not kept with the installation: they are what says who
+// is trusted to have signed the evidence, and come from where the caller
+// reads them every time. What is kept is the evidence, which is verified
+// against them as it was when the artifact was installed, and the subject
+// that was verified: the artifact, by its digests.
+func (di *defaultImplementation) VerifyInstalled(
+	opts *Options, policies []*papi.PolicySet, record *inventory.Record,
+) (bool, *papi.ResultSet, error) {
+	inv, err := di.openInventory()
+	if err != nil {
+		return false, nil, err
+	}
+	kept := verificationPath(inv, record)
+	if kept == "" {
+		return false, nil, fmt.Errorf("%s %s has no verification results kept", record.Name, record.Version)
+	}
+
+	// The results have to be the ones that were kept, about the artifact
+	// that was installed.
+	if expected := record.Verification.Digest[algorithmSHA256]; expected != "" {
+		actual, err := fileDigest(kept)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil, fmt.Errorf(
+					"the verification results of %s %s are missing: %w", record.Name, record.Version, ErrInstallModified,
+				)
+			}
+			return false, nil, fmt.Errorf("checking verification results: %w", err)
+		}
+		if actual != expected {
+			return false, nil, fmt.Errorf(
+				"the verification results of %s %s are not the ones that were kept: %w",
+				record.Name, record.Version, ErrInstallModified,
+			)
+		}
+	}
+	subject, err := keptSubject(kept)
+	if err != nil {
+		return false, nil, fmt.Errorf("reading verification results: %w", err)
+	}
+	if recorded := record.Digest[algorithmSHA256]; recorded != "" && subject.GetDigest()[algorithmSHA256] != recorded {
+		return false, nil, fmt.Errorf(
+			"the verification results of %s %s are about another artifact: %w",
+			record.Name, record.Version, ErrInstallModified,
+		)
+	}
+
+	clctr, err := results.New(results.WithPath(kept))
+	if err != nil {
+		return false, nil, fmt.Errorf("reading the evidence kept with the installation: %w", err)
+	}
+	return verifySubject(opts, policies, recordAsset(record), subject, clctr)
+}
+
+// recordAsset returns the release asset an installation's record is about.
+func recordAsset(record *inventory.Record) *github.Asset {
+	return &github.Asset{
+		Host: record.Host, Org: record.Org, Repo: record.Repo,
+		Version: record.Version, Name: record.Asset,
+		Os: record.OS, Arch: record.Arch,
+	}
+}
+
+// keptSubject reads the subject of the verification results kept with an
+// installation: the artifact that was verified.
+func keptSubject(file string) (*intoto.ResourceDescriptor, error) {
+	envs, err := envelope.Parsers.ParseFiles([]string{file})
+	if err != nil {
+		return nil, err
+	}
+	if len(envs) != 1 || envs[0].GetPredicate() == nil {
+		return nil, errors.New("not a results attestation")
+	}
+	set := &papi.ResultSet{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(envs[0].GetPredicate().GetData(), set); err != nil {
+		return nil, fmt.Errorf("parsing results: %w", err)
+	}
+	if len(set.GetSubject().GetDigest()) == 0 {
+		return nil, errors.New("results name no subject")
+	}
+	return set.GetSubject(), nil
+}
+
+// verifySubject verifies a subject with a set of policies, reading the
+// evidence from a collector, and tells the listener how it goes.
+func verifySubject(
+	opts *Options, policies []*papi.PolicySet, asset github.AssetDataProvider,
+	subject *intoto.ResourceDescriptor, clctr attestation.Repository,
+) (bool, *papi.ResultSet, error) {
+	opts.Listener.HandleEvent(
+		&Event{Object: EventObjectVerification, Verb: EventVerbRunning},
+	)
+
+	// Create the new ampel verifier
+	vrfr, err := verifier.New(verifier.WithCollector(clctr))
+	if err != nil {
+		return false, nil, fmt.Errorf("creating new AMPEL verifier: %w", err)
 	}
 
 	// Run the artifact verification, one policy set at a time. Verifying a
