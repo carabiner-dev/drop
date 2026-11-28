@@ -76,12 +76,31 @@ type Record struct {
 	// (packages only).
 	PackageFormat string `json:"packageFormat,omitempty"`
 
+	// Verification points to the results of the verification the artifact
+	// passed when it was installed, kept with the evidence it was verified
+	// on. It is absent when the artifact was installed without verifying
+	// it, or recorded before the results were kept.
+	Verification *Verification `json:"verification,omitempty"`
+
 	// Verified records if the artifact passed policy verification or was
 	// installed with verification disabled.
 	Verified bool `json:"verified"`
 
 	InstalledAt time.Time `json:"installedAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// Verification locates the results of the verification of an installed
+// artifact: an attestation of the results that carries the evidence they
+// were reached on, enough to run the verification again.
+type Verification struct {
+	// Path of the results attestation, relative to the directory of the
+	// inventory.
+	Path string `json:"path"`
+
+	// Digest captures the hashes of the results attestation, keyed by
+	// algorithm.
+	Digest map[string]string `json:"digest,omitempty"`
 }
 
 // InstalledDigest returns the hashes the installed file is expected to have,
@@ -156,6 +175,16 @@ func OpenFile(path string) (*Inventory, error) {
 		inv.Installs = map[string]*Record{}
 	}
 	return inv, nil
+}
+
+// Dir returns the directory of the file the inventory is bound to, where the
+// files it refers to are kept. It is empty when the inventory is not bound
+// to a file.
+func (inv *Inventory) Dir() string {
+	if inv.path == "" {
+		return ""
+	}
+	return filepath.Dir(inv.path)
 }
 
 // Save atomically writes the inventory back to the file it was loaded from.

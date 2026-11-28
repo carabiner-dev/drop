@@ -19,6 +19,7 @@ import (
 	"github.com/go-git/go-billy/v5/helper/iofs"
 	intoto "github.com/in-toto/attestation/go/v1"
 	acontext "github.com/policylabs/ampel/pkg/context"
+	"github.com/policylabs/ampel/pkg/evidence"
 	"github.com/policylabs/ampel/pkg/verifier"
 	"github.com/policylabs/attestation"
 	"github.com/policylabs/collector"
@@ -76,7 +77,12 @@ type installerImplementation interface {
 
 	// RecordInstall registers a successful installation in the user's
 	// inventory database so it can later be verified, updated or removed.
-	RecordInstall(*GetOptions, *InstallArtifact, string, bool) error
+	RecordInstall(*GetOptions, *InstallArtifact, string, *KeptVerification) error
+
+	// KeepVerification stores the results of the verification an artifact
+	// passed, before the artifact is installed. They are not part of the
+	// installation's record until RecordInstall puts them there.
+	KeepVerification(*GetOptions, *InstallArtifact, *papi.ResultSet) (*KeptVerification, error)
 
 	// RemoveInstalled removes the artifact a previous installation left in
 	// the system: a binary file or a package (through the package manager).
@@ -645,8 +651,11 @@ func (di *defaultImplementation) VerifyAsset(
 	resultSet := &papi.ResultSet{}
 	statuses := make([]string, 0, len(policies))
 
-	// Policies get the release coordinates as context values
+	// Policies get the release coordinates as context values. The results
+	// carry the evidence they are reached on, so that they are enough to
+	// verify the asset again later (see keepVerification).
 	vopts := verifier.NewVerificationOptions()
+	vopts.EmbedEvidence = true
 	releaseValues := releaseContext(asset)
 	vopts.WithContextProvider(&releaseValues)
 
@@ -666,6 +675,10 @@ func (di *defaultImplementation) VerifyAsset(
 	}
 	passed, applied := verificationOutcome(statuses)
 	finalizeResultSet(resultSet, subject, policies, start, passed)
+
+	// The sets are verified one by one, which leaves the content of each
+	// attestation in every reference to it: keep it once.
+	evidence.Record(resultSet, true)
 
 	// Report every policy's outcome with the message its tenets produced
 	for _, r := range resultSet.GetResults() {

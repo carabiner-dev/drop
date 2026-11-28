@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/sirupsen/logrus"
+	papi "github.com/policylabs/policy/api/v1"
 
 	"github.com/carabiner-dev/drop/pkg/github"
 )
@@ -202,7 +202,9 @@ func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetO
 	// (and the verified artifact) once installed or on error.
 	defer os.RemoveAll(filepath.Dir(downloadPath)) //nolint:errcheck
 
-	// Verify the asset data
+	// Verify the asset data. The results of a verification that passed are
+	// recorded with the installation.
+	var verification *papi.ResultSet
 	if opts.SkipVerification {
 		opts.Listener.HandleEvent(
 			&Event{Object: EventObjectVerification, Verb: EventVerbSkipped},
@@ -212,6 +214,7 @@ func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetO
 		if err != nil && !errors.Is(err, ErrNoPolicyApplies) {
 			return fmt.Errorf("error verifying asset: %w", err)
 		}
+		verification = resultSet
 
 		// The verification is attested whatever its outcome. The file
 		// lands outside the temporary download directory.
@@ -233,15 +236,32 @@ func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetO
 
 	// TODO(puerco): Probably here we should output a summary of the verification
 
+	// Keep the results of the verification before touching the system.
+	// What drop installs it keeps track of, with what it was verified on:
+	// an artifact whose verification cannot be kept is not installed.
+	var kept *KeptVerification
+	if verification != nil {
+		kept, err = dropper.impl.KeepVerification(&opts, artifact, verification)
+		if err != nil {
+			return fmt.Errorf("keeping the verification results, nothing was installed: %w", err)
+		}
+	}
+
 	// Install the asset in the system
 	if err := dropper.impl.InstallAsset(&opts, sysinfo, artifact, downloadPath); err != nil {
+		kept.Discard()
 		return fmt.Errorf("installing asset: %w", err)
 	}
 
-	// Register the installation in the inventory. The app is already
-	// installed at this point, so a recording failure is not fatal.
-	if err := dropper.impl.RecordInstall(&opts, artifact, downloadPath, !opts.SkipVerification); err != nil {
-		logrus.Warnf("app installed, but recording it in the inventory failed: %v", err)
+	// Register the installation in the inventory. The app is installed at
+	// this point and that cannot be taken back, but an installation drop
+	// has no record of is not one it can vouch for: it is an error.
+	if err := dropper.impl.RecordInstall(&opts, artifact, downloadPath, kept); err != nil {
+		kept.Discard()
+		return fmt.Errorf(
+			"%s was installed, but recording the installation failed: %w",
+			installableName(artifact), err,
+		)
 	}
 
 	// When reinstalling in another format (or to another directory), the

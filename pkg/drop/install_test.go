@@ -5,6 +5,7 @@ package drop
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -13,10 +14,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
 
+	gointoto "github.com/in-toto/attestation/go/v1"
+	papi "github.com/policylabs/policy/api/v1"
 	"github.com/stretchr/testify/require"
 
 	"github.com/carabiner-dev/drop/pkg/github"
@@ -677,7 +681,11 @@ func TestRecordInstall(t *testing.T) {
 			di := &defaultImplementation{inventoryPath: invPath}
 			opts := &GetOptions{BinDir: testOptBin}
 
-			require.NoError(t, di.RecordInstall(opts, tc.artifact, downloaded, tc.verified))
+			var kept *KeptVerification
+			if tc.verified {
+				kept = keepResults(t, di, tc.artifact)
+			}
+			require.NoError(t, di.RecordInstall(opts, tc.artifact, downloaded, kept))
 
 			inv, err := inventory.OpenFile(invPath)
 			require.NoError(t, err)
@@ -1113,7 +1121,7 @@ const (
 // verified.
 func TestRecordInstallFileDigest(t *testing.T) {
 	t.Parallel()
-	asset := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName, Version: "v0.1.0", Name: testBinFile}
+	asset := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName, Version: testVersion, Name: testBinFile}
 	digest := func(data string) string {
 		sum := sha256.Sum256([]byte(data))
 		return hex.EncodeToString(sum[:])
@@ -1140,7 +1148,7 @@ func TestRecordInstallFileDigest(t *testing.T) {
 
 			invPath := filepath.Join(t.TempDir(), "installed.json")
 			di := &defaultImplementation{inventoryPath: invPath}
-			require.NoError(t, di.RecordInstall(&GetOptions{BinDir: binDir}, tc.artifact, downloaded, true))
+			require.NoError(t, di.RecordInstall(&GetOptions{BinDir: binDir}, tc.artifact, downloaded, keepResults(t, di, tc.artifact)))
 
 			inv, err := inventory.OpenFile(invPath)
 			require.NoError(t, err)
@@ -1380,5 +1388,284 @@ func TestInstallAlreadyInstalled(t *testing.T) {
 			}
 			require.ErrorIs(t, err, tc.expect)
 		})
+	}
+}
+
+// evidenceResults returns the results of a verification that carry the
+// attestation they were reached on.
+func evidenceResults() *papi.ResultSet {
+	return &papi.ResultSet{
+		Status:  papi.StatusPASS,
+		Subject: &gointoto.ResourceDescriptor{Name: testBinFile, Digest: map[string]string{algoSHA256: "bb"}},
+		Results: []*papi.Result{{
+			Status: papi.StatusPASS,
+			EvalResults: []*papi.EvalResult{{
+				Id: "provenance", Status: papi.StatusPASS,
+				Statements: []*papi.StatementRef{{
+					Type: "https://slsa.dev/provenance/v1",
+					Attestation: &gointoto.ResourceDescriptor{
+						Uri:       "release:carabiner-dev/drop@" + testVersion,
+						Digest:    map[string]string{algoSHA256: "aa"},
+						Content:   []byte(`{"the":"provenance"}`),
+						MediaType: "application/vnd.in-toto+json",
+					},
+				}},
+			}},
+		}},
+	}
+}
+
+// keepResults keeps the results of a verification for an artifact about to
+// be installed.
+func keepResults(t *testing.T, di *defaultImplementation, artifact *InstallArtifact) *KeptVerification {
+	t.Helper()
+	kept, err := di.KeepVerification(&GetOptions{}, artifact, evidenceResults())
+	require.NoError(t, err)
+	return kept
+}
+
+// The results of the verification an artifact passed are kept next to the
+// inventory before it is installed, with the evidence they carry, and become
+// part of the record when the installation is recorded. They go when the
+// app is installed again or removed.
+func TestRecordInstallKeepsVerification(t *testing.T) {
+	t.Parallel()
+	asset := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName, Version: testVersion, Name: testBinFile}
+	artifact := &InstallArtifact{Kind: ArtifactBinary, Asset: asset, InstallName: testAppName}
+	downloaded := filepath.Join(t.TempDir(), testBinFile)
+	require.NoError(t, os.WriteFile(downloaded, []byte("the artifact"), 0o600))
+
+	dir := t.TempDir()
+	invPath := filepath.Join(dir, "installed.json")
+	di := &defaultImplementation{inventoryPath: invPath}
+	opts := &GetOptions{BinDir: t.TempDir()}
+	recorded := func() *inventory.Record {
+		t.Helper()
+		inv, err := inventory.OpenFile(invPath)
+		require.NoError(t, err)
+		record := inv.Get("github.com/carabiner-dev/drop#drop")
+		require.NotNil(t, record)
+		return record
+	}
+	path := filepath.Join(dir, "verifications", "github.com", "carabiner-dev", "drop", "drop.intoto.json")
+
+	// Kept, the results are on disk but in no record yet
+	kept := keepResults(t, di, artifact)
+	require.NoFileExists(t, path)
+	require.FileExists(t, path+pendingSuffix)
+
+	require.NoError(t, di.RecordInstall(opts, artifact, downloaded, kept))
+	record := recorded()
+	require.True(t, record.Verified)
+	require.NotNil(t, record.Verification)
+	require.Equal(t, "verifications/github.com/carabiner-dev/drop/drop.intoto.json", record.Verification.Path)
+	require.NoFileExists(t, path+pendingSuffix)
+
+	// The file is an attestation of the results, with the evidence in it
+	data, err := os.ReadFile(path) //nolint:gosec // a file the test just had written
+	require.NoError(t, err)
+	sum := sha256.Sum256(data)
+	require.Equal(t, map[string]string{algoSHA256: hex.EncodeToString(sum[:])}, record.Verification.Digest)
+	require.Contains(t, string(data), "https://carabiner.dev/ampel/resultset/v0")
+	require.Contains(t, string(data), base64.StdEncoding.EncodeToString([]byte(`{"the":"provenance"}`)))
+
+	// Results kept for an installation that does not happen are discarded,
+	// and those of the installation there is stay as they were.
+	kept = keepResults(t, di, artifact)
+	require.FileExists(t, path+pendingSuffix)
+	kept.Discard()
+	require.NoFileExists(t, path+pendingSuffix)
+	still, err := os.ReadFile(path) //nolint:gosec // a file the test just had written
+	require.NoError(t, err)
+	require.Equal(t, data, still)
+	require.Error(t, di.RecordInstall(opts, artifact, downloaded, kept), "discarded results cannot be recorded")
+	kept.Discard()
+	(*KeptVerification)(nil).Discard()
+
+	// Installed again without verifying: the record says so and the results
+	// of the previous installation, which are about another artifact, go.
+	require.NoError(t, di.RecordInstall(opts, artifact, downloaded, nil))
+	record = recorded()
+	require.False(t, record.Verified)
+	require.Nil(t, record.Verification)
+	require.NoFileExists(t, path)
+
+	// And they go with the record when the app is forgotten
+	require.NoError(t, di.RecordInstall(opts, artifact, downloaded, keepResults(t, di, artifact)))
+	require.FileExists(t, path)
+	require.NoError(t, di.ForgetInstall(opts, &inventory.Record{
+		Host: asset.Host, Org: asset.Org, Repo: asset.Repo, Name: testAppName,
+	}))
+	require.NoFileExists(t, path)
+}
+
+// Results that cannot be kept are an error, with nothing left behind.
+func TestKeepVerificationErrors(t *testing.T) {
+	t.Parallel()
+	asset := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName, Version: testVersion, Name: testBinFile}
+	artifact := &InstallArtifact{Kind: ArtifactBinary, Asset: asset, InstallName: testAppName}
+	dir := t.TempDir()
+	di := &defaultImplementation{inventoryPath: filepath.Join(dir, "installed.json")}
+
+	_, err := di.KeepVerification(&GetOptions{}, artifact, nil)
+	require.Error(t, err)
+
+	// Results the attester refuses: they name no subject
+	_, err = di.KeepVerification(&GetOptions{}, artifact, &papi.ResultSet{Status: papi.StatusPASS})
+	require.ErrorContains(t, err, "writing verification results")
+	require.NoFileExists(t, filepath.Join(
+		dir, "verifications", "github.com", "carabiner-dev", "drop", "drop.intoto.json"+pendingSuffix,
+	))
+
+	// Nowhere to write them: a file sits where the directory would be
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "blocked"), []byte("x"), 0o600))
+	blocked := &defaultImplementation{inventoryPath: filepath.Join(dir, "blocked", "installed.json")}
+	_, err = blocked.KeepVerification(&GetOptions{}, artifact, evidenceResults())
+	require.Error(t, err)
+}
+
+// The steps of an installation, as installSteps names them.
+const (
+	stepVerify  = "verify"
+	stepKeep    = "keep"
+	stepInstall = "install-asset"
+	stepRecord  = "record"
+)
+
+// installSteps is an installer that records the steps of an installation as
+// they are taken and fails the one it is told to. Any step it does not
+// implement panics on the nil implementation it embeds.
+type installSteps struct {
+	installerImplementation
+	fail      string
+	steps     []string
+	discarded func() bool
+}
+
+var errStep = errors.New("step failed")
+
+func (s *installSteps) step(name string) error {
+	s.steps = append(s.steps, name)
+	if s.fail == name {
+		return errStep
+	}
+	return nil
+}
+
+func (*installSteps) GetSystemInfo(*Options) (*system.Info, error) { return &system.Info{}, nil }
+
+func (*installSteps) SelectInstallArtifact(*GetOptions, *github.Client, *system.Info, github.AssetDataProvider) (*InstallArtifact, error) {
+	return &InstallArtifact{
+		Kind:  ArtifactBinary,
+		Asset: &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName, Version: testVersion, Name: testBinFile},
+		Name:  testAppName, InstallName: testAppName,
+	}, nil
+}
+
+func (*installSteps) FetchPolicies(*Options, github.AssetDataProvider) ([]*papi.PolicySet, error) {
+	return []*papi.PolicySet{{}}, nil
+}
+
+func (*installSteps) DownloadAssetToTmp(*GetOptions, github.AssetDataProvider) (string, error) {
+	dir, err := os.MkdirTemp("", "drop-test-")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, testBinFile), nil
+}
+
+func (s *installSteps) VerifyAsset(*Options, []*papi.PolicySet, github.AssetDataProvider, string) (bool, *papi.ResultSet, error) {
+	return true, evidenceResults(), s.step(stepVerify)
+}
+
+func (s *installSteps) KeepVerification(*GetOptions, *InstallArtifact, *papi.ResultSet) (*KeptVerification, error) {
+	if err := s.step(stepKeep); err != nil {
+		return nil, err
+	}
+	pending := filepath.Join(os.TempDir(), "drop-test-pending-"+strconv.Itoa(os.Getpid())+"-"+s.fail)
+	if err := os.WriteFile(pending, []byte("{}"), 0o600); err != nil {
+		return nil, err
+	}
+	s.discarded = func() bool {
+		_, err := os.Stat(pending)
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return &KeptVerification{pending: pending, final: pending + ".final"}, nil
+}
+
+func (s *installSteps) InstallAsset(*GetOptions, *system.Info, *InstallArtifact, string) error {
+	return s.step(stepInstall)
+}
+
+func (s *installSteps) RecordInstall(_ *GetOptions, _ *InstallArtifact, _ string, kept *KeptVerification) error {
+	if err := s.step(stepRecord); err != nil {
+		return err
+	}
+	kept.Discard()
+	return nil
+}
+
+// The verification results are kept before anything is installed, and an
+// installation that cannot be kept track of fails: nothing is installed
+// when they cannot be kept, and failing to record it is an error.
+func TestInstallKeepsTrack(t *testing.T) {
+	t.Parallel()
+	spec := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName}
+	for _, tc := range []struct {
+		fail    string
+		steps   []string
+		message string
+	}{
+		{"", []string{stepVerify, stepKeep, stepInstall, stepRecord}, ""},
+		{stepKeep, []string{stepVerify, stepKeep}, "nothing was installed"},
+		{stepInstall, []string{stepVerify, stepKeep, stepInstall}, "installing asset"},
+		{stepRecord, []string{stepVerify, stepKeep, stepInstall, stepRecord}, "recording the installation failed"},
+	} {
+		t.Run("fail-"+tc.fail, func(t *testing.T) {
+			t.Parallel()
+			impl := &installSteps{fail: tc.fail}
+			dropper := &Dropper{impl: impl}
+			err := dropper.Install(spec)
+			require.Equal(t, tc.steps, impl.steps)
+			if tc.fail == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, errStep)
+			require.ErrorContains(t, err, tc.message)
+			// Results kept for an installation that failed are not left behind
+			if impl.discarded != nil {
+				require.True(t, impl.discarded(), "the kept results were not discarded")
+			}
+		})
+	}
+}
+
+// A record cannot make drop touch a file outside of where the verification
+// results are kept.
+func TestVerificationPath(t *testing.T) {
+	t.Parallel()
+	inv, err := inventory.OpenFile(filepath.Join(t.TempDir(), "installed.json"))
+	require.NoError(t, err)
+	for path, ok := range map[string]bool{
+		"verifications/github.com/org/repo/app.intoto.json": true,
+		"verifications/../installed.json":                   false,
+		"../outside.json":                                   false,
+		"/etc/passwd":                                       false,
+		"elsewhere/app.intoto.json":                         false,
+		"":                                                  false,
+	} {
+		got := verificationPath(inv, &inventory.Record{Verification: &inventory.Verification{Path: path}})
+		require.Equal(t, ok, got != "", path)
+	}
+	require.Empty(t, verificationPath(inv, &inventory.Record{}))
+}
+
+func TestPathSegment(t *testing.T) {
+	t.Parallel()
+	for name, expect := range map[string]string{
+		testAppName: testAppName, "a/b": "a_b", `a\b`: "a_b", "c:d": "c_d", "": "_", ".": "_", "..": "_",
+	} {
+		require.Equal(t, expect, pathSegment(name), name)
 	}
 }

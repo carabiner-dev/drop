@@ -13,8 +13,10 @@ import (
 	"strings"
 
 	"github.com/policylabs/ampel/pkg/attest"
+	"github.com/policylabs/ampel/pkg/evidence"
 	"github.com/policylabs/ampel/pkg/verifier"
 	papi "github.com/policylabs/policy/api/v1"
+	"google.golang.org/protobuf/proto"
 	util "sigs.k8s.io/release-utils/helpers"
 
 	"github.com/carabiner-dev/drop/pkg/github"
@@ -94,8 +96,17 @@ func (di *defaultImplementation) AttestResults(
 		return "", fmt.Errorf("creating attestation directory: %w", err)
 	}
 
+	// The attestation written for the user references the evidence, it does
+	// not carry it: the results that do are the ones kept with an
+	// installation.
+	public, ok := proto.Clone(results).(*papi.ResultSet)
+	if !ok {
+		return "", errors.New("copying verification results")
+	}
+	evidence.Record(public, false)
+
 	attester := attest.New(attest.WithSigner(opts.Signer))
-	if err := attester.AttestToFile(path, results, attest.WithFormat(format)); err != nil {
+	if err := attester.AttestToFile(path, public, attest.WithFormat(format)); err != nil {
 		_ = os.Remove(path) //nolint:errcheck
 		return "", fmt.Errorf("writing %s attestation: %w", format, err)
 	}

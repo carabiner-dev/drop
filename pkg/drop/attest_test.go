@@ -328,3 +328,29 @@ func TestWithAttestation(t *testing.T) {
 		})
 	}
 }
+
+// The attestation written for the user references the evidence of the
+// verification without carrying it, and the results it is written from are
+// left with theirs: they are the ones kept with an installation.
+func TestAttestResultsLeavesEvidenceOut(t *testing.T) {
+	t.Parallel()
+	results := evidenceResults()
+	evidence := base64.StdEncoding.EncodeToString(
+		results.GetResults()[0].GetEvalResults()[0].GetStatements()[0].GetAttestation().GetContent(),
+	)
+
+	di := &defaultImplementation{}
+	opts := &GetOptions{AttestationPath: filepath.Join(t.TempDir(), "results.json")}
+	opts.Listener = &NoopListener{}
+	path, err := di.AttestResults(opts, testAppName, testAsset(), results)
+	require.NoError(t, err)
+
+	data, err := os.ReadFile(path) //nolint:gosec // a file the test just had written
+	require.NoError(t, err)
+	require.Contains(t, string(data), predicateTypeResultSet)
+	require.NotContains(t, string(data), evidence)
+
+	ref := results.GetResults()[0].GetEvalResults()[0].GetStatements()[0].GetAttestation()
+	require.NotEmpty(t, ref.GetContent())
+	require.NotEmpty(t, ref.GetMediaType())
+}
