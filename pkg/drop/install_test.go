@@ -1505,6 +1505,15 @@ type installSteps struct {
 	fail      string
 	steps     []string
 	discarded func() bool
+
+	// noPolicies has no policies published for the artifact, and verdict
+	// is how its verification ends when it is not nil: the artifact fails
+	// with it.
+	noPolicies bool
+	verdict    error
+	// recorded tells if the installation was recorded with the results of
+	// a verification.
+	recorded *bool
 }
 
 var errStep = errors.New("step failed")
@@ -1527,7 +1536,10 @@ func (*installSteps) SelectInstallArtifact(*GetOptions, *github.Client, *system.
 	}, nil
 }
 
-func (*installSteps) FetchPolicies(*Options, github.AssetDataProvider) ([]*papi.PolicySet, error) {
+func (s *installSteps) FetchPolicies(*Options, github.AssetDataProvider) ([]*papi.PolicySet, error) {
+	if s.noPolicies {
+		return nil, nil
+	}
 	return []*papi.PolicySet{{}}, nil
 }
 
@@ -1540,7 +1552,17 @@ func (*installSteps) DownloadAssetToTmp(*GetOptions, github.AssetDataProvider) (
 }
 
 func (s *installSteps) VerifyAsset(*Options, []*papi.PolicySet, github.AssetDataProvider, string) (bool, *papi.ResultSet, error) {
-	return true, evidenceResults(), s.step(stepVerify)
+	if err := s.step(stepVerify); err != nil {
+		return true, evidenceResults(), err
+	}
+	switch {
+	case s.verdict == nil:
+		return true, evidenceResults(), nil
+	case errors.Is(s.verdict, ErrNoPolicyApplies):
+		return false, evidenceResults(), ErrNoPolicyApplies
+	default:
+		return false, evidenceResults(), nil
+	}
 }
 
 func (s *installSteps) KeepVerification(*GetOptions, *InstallArtifact, *papi.ResultSet) (*KeptVerification, error) {
@@ -1566,6 +1588,8 @@ func (s *installSteps) RecordInstall(_ *GetOptions, _ *InstallArtifact, _ string
 	if err := s.step(stepRecord); err != nil {
 		return err
 	}
+	verified := kept != nil
+	s.recorded = &verified
 	kept.Discard()
 	return nil
 }
@@ -1675,11 +1699,20 @@ func TestInstallVerifiesInstalledAgain(t *testing.T) {
 			Kind: string(ArtifactPackage),
 		}
 		if kept {
+			r.Verified = true
 			r.Verification = &inventory.Verification{Path: "verifications/x.intoto.json"}
 		}
 		return r
 	}
+	// verifiedRecord is of an app installed verified before the results of
+	// a verification were kept.
+	verifiedRecord := func() *inventory.Record {
+		r := record(false)
+		r.Verified = true
+		return r
+	}
 	policies := []*papi.PolicySet{{}}
+	const verifiedAgain, notVerified = "true", "false"
 	fetched := "policies:" + testAppName + "@" + installedVersion
 
 	for _, tc := range []struct {
@@ -1694,7 +1727,7 @@ func TestInstallVerifiesInstalledAgain(t *testing.T) {
 		{
 			name:  "passes-again",
 			impl:  &installedOnly{record: record(true), policies: policies, ok: true},
-			calls: []string{fetched, stepVerify}, verified: "true", reason: "passed verification again",
+			calls: []string{fetched, stepVerify}, verified: verifiedAgain, reason: "passed verification again",
 		},
 		{
 			name:  "fails-now",
@@ -1724,13 +1757,19 @@ func TestInstallVerifiesInstalledAgain(t *testing.T) {
 		{
 			// Nothing was kept to verify it on: no policy is even fetched
 			name:     "nothing-kept",
+			impl:     &installedOnly{record: verifiedRecord(), policies: policies, ok: true},
+			verified: notVerified, reason: "no verification results were kept",
+		},
+		{
+			// Installed without verification, it is not held to one now
+			name:     "installed-without-verification",
 			impl:     &installedOnly{record: record(false), policies: policies, ok: true},
-			verified: "false", reason: "no verification results were kept",
+			verified: notVerified, reason: "it was installed without verification",
 		},
 		{
 			name: "verification-disabled",
 			impl: &installedOnly{record: record(true), policies: policies, ok: true}, insecure: true,
-			verified: "false", reason: "verification is disabled",
+			verified: notVerified, reason: "verification is disabled",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1758,4 +1797,76 @@ func TestInstallVerifiesInstalledAgain(t *testing.T) {
 			require.Contains(t, event.GetDataField("reason"), tc.reason)
 		})
 	}
+}
+
+// An artifact is verified when that is possible: when policies are published
+// for it and apply to it. When they are not it is installed without
+// verification, and recorded as such. One that policies apply to and fails
+// them is refused all the same. Without the option, an artifact there is
+// nothing to verify with is refused, as ever.
+func TestInstallVerifyWhenPossible(t *testing.T) {
+	t.Parallel()
+	spec := &github.Asset{Host: installedHost, Org: testOrg, Repo: testAppName}
+	verified, unverified := true, false
+	for _, tc := range []struct {
+		name     string
+		impl     *installSteps
+		possible bool
+		steps    []string
+		recorded *bool
+		expect   error
+	}{
+		{
+			name: "policies-apply-and-pass", impl: &installSteps{}, possible: true,
+			steps: []string{stepVerify, stepKeep, stepInstall, stepRecord}, recorded: &verified,
+		},
+		{
+			name: "no-policies", impl: &installSteps{noPolicies: true}, possible: true,
+			steps: []string{stepInstall, stepRecord}, recorded: &unverified,
+		},
+		{
+			name: "no-policy-applies", impl: &installSteps{verdict: ErrNoPolicyApplies}, possible: true,
+			steps: []string{stepVerify, stepInstall, stepRecord}, recorded: &unverified,
+		},
+		{
+			name: "policies-apply-and-fail", impl: &installSteps{verdict: ErrVerificationFailed}, possible: true,
+			steps: []string{stepVerify}, expect: ErrVerificationFailed,
+		},
+		{
+			name: "required/no-policies", impl: &installSteps{noPolicies: true},
+			steps: nil, expect: ErrNoPolicyAvailable,
+		},
+		{
+			name: "required/no-policy-applies", impl: &installSteps{verdict: ErrNoPolicyApplies},
+			steps: []string{stepVerify}, expect: ErrNoPolicyApplies,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dropper := &Dropper{impl: tc.impl}
+			err := dropper.Install(spec, WithVerifyWhenPossible(tc.possible))
+			require.Equal(t, tc.steps, tc.impl.steps)
+			if tc.expect != nil {
+				require.ErrorIs(t, err, tc.expect)
+				require.Nil(t, tc.impl.recorded, "nothing was installed")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.recorded, tc.impl.recorded)
+		})
+	}
+}
+
+// Asking to verify when possible is asking to verify: it undoes an earlier
+// request to skip verification.
+func TestWithVerifyWhenPossible(t *testing.T) {
+	t.Parallel()
+	opts := &GetOptions{}
+	require.NoError(t, WithVerifyDownloads(false)(opts))
+	require.True(t, opts.SkipVerification)
+	require.NoError(t, WithVerifyWhenPossible(true)(opts))
+	require.False(t, opts.SkipVerification)
+	require.True(t, opts.VerifyWhenPossible)
+	require.NoError(t, WithVerifyWhenPossible(false)(opts))
+	require.False(t, opts.VerifyWhenPossible)
 }

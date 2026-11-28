@@ -191,6 +191,12 @@ func (dropper *Dropper) verifyInstalled(opts *GetOptions, record *inventory.Reco
 	if opts.SkipVerification {
 		return done(false, "; not verified again, as verification is disabled")
 	}
+	// What governs is the record of the installation. An app that was
+	// installed without verification is not held to one now: most likely
+	// there was nothing to verify it with.
+	if !record.Verified {
+		return done(false, "; not verified, as it was installed without verification")
+	}
 	if record.Verification == nil {
 		return done(false, "; not verified again, as no verification results were kept with it")
 	}
@@ -268,7 +274,11 @@ func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetO
 	}
 
 	if len(policies) == 0 && !opts.SkipVerification {
-		return ErrNoPolicyAvailable
+		if !opts.VerifyWhenPossible {
+			return ErrNoPolicyAvailable
+		}
+		// Nothing to verify it with, and that is allowed this time
+		opts.SkipVerification = true
 	}
 
 	// Downlad the asset to install
@@ -293,6 +303,18 @@ func (dropper *Dropper) Install(spec github.AssetDataProvider, funcs ...FuncGetO
 			return fmt.Errorf("error verifying asset: %w", err)
 		}
 		verification = resultSet
+
+		// Policies that do not apply to this release verified nothing.
+		// When that is allowed the artifact goes in without verification,
+		// and is recorded as such: there are no results to keep.
+		unverifiable := !ok && errors.Is(err, ErrNoPolicyApplies) && opts.VerifyWhenPossible
+		if unverifiable {
+			ok, verification = true, nil
+			opts.SkipVerification = true
+			opts.Listener.HandleEvent(
+				&Event{Object: EventObjectVerification, Verb: EventVerbSkipped},
+			)
+		}
 
 		// The verification is attested whatever its outcome. The file
 		// lands outside the temporary download directory.

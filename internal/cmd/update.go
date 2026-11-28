@@ -63,6 +63,11 @@ made when each app was installed: the artifact kind (binary, package or
 archive), the binaries directory, the file picked from an archive and the
 verification settings.
 
+An app that was installed verified is updated verified, or not at all. One
+that was installed with --insecure is verified when policies are published
+for the new release by then, and updated without verification when there
+still are none.
+
 Before updating, %s prints a summary of the pending updates and
 asks for confirmation. Use --yes/-y to skip the confirmation prompt and
 any other question, such as which executable to install when the layout
