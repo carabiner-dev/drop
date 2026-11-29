@@ -88,6 +88,12 @@ func (di *defaultImplementation) ForgetInstall(_ *GetOptions, record *inventory.
 	if err != nil {
 		return err
 	}
+	// The results of its verification go with the record. They are looked
+	// up in the inventory, not in the record handed over, which may be a
+	// copy made before they were kept.
+	if recorded := inv.Get(record.Key()); recorded != nil {
+		removeVerification(inv, recorded)
+	}
 	if !inv.Remove(record.Key()) {
 		return nil
 	}

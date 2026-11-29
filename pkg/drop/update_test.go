@@ -103,7 +103,10 @@ func TestUpdateInstallOptions(t *testing.T) {
 			// filepath.Dir returns OS-native separators on windows
 			require.Equal(t, filepath.FromSlash(tc.expectBinDir), opts.BinDir)
 			require.Equal(t, tc.expectEntry, opts.ArchiveEntry)
-			require.Equal(t, tc.expectSkipVerify, opts.SkipVerification)
+			// An app installed verified is updated verified. One installed
+			// without verification is verified when that is possible.
+			require.False(t, opts.SkipVerification)
+			require.Equal(t, tc.expectSkipVerify, opts.VerifyWhenPossible)
 		})
 	}
 }

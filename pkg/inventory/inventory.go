@@ -50,11 +50,24 @@ type Record struct {
 	// Asset is the exact release asset that was downloaded.
 	Asset string `json:"asset"`
 
+	// OS and Arch are the platform of the asset, when the release tells.
+	// The policies an asset is verified with can read them, so verifying
+	// it again takes them.
+	OS   string `json:"os,omitempty"`
+	Arch string `json:"arch,omitempty"`
+
 	// Digest captures the hashes of the verified artifact, keyed by
 	// algorithm. For binaries it can be checked against the installed
 	// file, for packages integrity checks are delegated to the package
 	// manager and the digest ties the record to the verified file.
 	Digest map[string]string `json:"digest,omitempty"`
+
+	// FileDigest captures the hashes of the file that was installed, keyed
+	// by algorithm (binaries and archives only). For a binary it is the
+	// digest of the verified artifact; for an archive, that of the file
+	// extracted from it. It is what tells if the installed file is still
+	// the one that was installed.
+	FileDigest map[string]string `json:"fileDigest,omitempty"`
 
 	// BinPath is the path where the binary was installed (binaries and
 	// archives only).
@@ -69,12 +82,49 @@ type Record struct {
 	// (packages only).
 	PackageFormat string `json:"packageFormat,omitempty"`
 
+	// Verification points to the results of the verification the artifact
+	// passed when it was installed, kept with the evidence it was verified
+	// on. It is absent when the artifact was installed without verifying
+	// it, or recorded before the results were kept.
+	Verification *Verification `json:"verification,omitempty"`
+
 	// Verified records if the artifact passed policy verification or was
 	// installed with verification disabled.
 	Verified bool `json:"verified"`
 
 	InstalledAt time.Time `json:"installedAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// Verification locates the results of the verification of an installed
+// artifact: an attestation of the results that carries the evidence they
+// were reached on, enough to run the verification again.
+type Verification struct {
+	// Path of the results attestation, relative to the directory of the
+	// inventory.
+	Path string `json:"path"`
+
+	// Digest captures the hashes of the results attestation, keyed by
+	// algorithm.
+	Digest map[string]string `json:"digest,omitempty"`
+}
+
+// InstalledDigest returns the hashes the installed file is expected to have,
+// nil when the record does not tell: a package, whose files are the package
+// manager's, or an archive recorded before the digest of the extracted file
+// was kept. A binary recorded without it has the digest of its artifact,
+// which is the file that was installed.
+func (r *Record) InstalledDigest() map[string]string {
+	if r.BinPath == "" {
+		return nil
+	}
+	if len(r.FileDigest) > 0 {
+		return r.FileDigest
+	}
+	if r.Kind == "binary" {
+		return r.Digest
+	}
+	return nil
 }
 
 // Key returns the string keying the record in the inventory.
@@ -131,6 +181,16 @@ func OpenFile(path string) (*Inventory, error) {
 		inv.Installs = map[string]*Record{}
 	}
 	return inv, nil
+}
+
+// Dir returns the directory of the file the inventory is bound to, where the
+// files it refers to are kept. It is empty when the inventory is not bound
+// to a file.
+func (inv *Inventory) Dir() string {
+	if inv.path == "" {
+		return ""
+	}
+	return filepath.Dir(inv.path)
 }
 
 // Save atomically writes the inventory back to the file it was loaded from.

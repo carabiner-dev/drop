@@ -18,6 +18,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/policylabs/ampel/pkg/attest"
+	papi "github.com/policylabs/policy/api/v1"
+	"github.com/sirupsen/logrus"
+
 	"github.com/carabiner-dev/drop/pkg/github"
 	"github.com/carabiner-dev/drop/pkg/inventory"
 	"github.com/carabiner-dev/drop/pkg/system"
@@ -547,7 +551,7 @@ func (di *defaultImplementation) SelectInstallArtifact(
 				if err != nil {
 					return nil, err
 				}
-				if err := di.previousInstall(opts, spec, inst.GetName()); err != nil {
+				if err := di.previousInstall(opts, spec, inst.GetName(), v.GetVersion()); err != nil {
 					return nil, err
 				}
 				opts.computedFilename = v.GetName()
@@ -568,7 +572,7 @@ func (di *defaultImplementation) SelectInstallArtifact(
 		if err != nil {
 			return nil, err
 		}
-		if err := di.previousInstall(opts, spec, installableName(artifact)); err != nil {
+		if err := di.previousInstall(opts, spec, installableName(artifact), plain.GetVersion()); err != nil {
 			return nil, err
 		}
 		opts.computedFilename = plain.GetName()
@@ -577,7 +581,7 @@ func (di *defaultImplementation) SelectInstallArtifact(
 
 	// Check the inventory before choosing: an app that is already
 	// installed is only reinstalled on request, reusing its choices.
-	if err := di.previousInstall(opts, spec, inst.GetName()); err != nil {
+	if err := di.previousInstall(opts, spec, inst.GetName(), inst.GetVersion()); err != nil {
 		return nil, err
 	}
 
@@ -696,9 +700,12 @@ func fileDigest(path string) (string, error) {
 }
 
 // RecordInstall registers a successful installation in the user's inventory
-// database so it can later be verified, updated or removed.
+// database so it can later be verified, updated or removed. The results of
+// the verification the artifact passed, kept before it was installed, become
+// part of the record; they are nil when it was installed without verifying
+// it.
 func (di *defaultImplementation) RecordInstall(
-	opts *GetOptions, artifact *InstallArtifact, downloadPath string, verified bool,
+	opts *GetOptions, artifact *InstallArtifact, downloadPath string, kept *KeptVerification,
 ) error {
 	inv, err := di.openInventory()
 	if err != nil {
@@ -721,8 +728,10 @@ func (di *defaultImplementation) RecordInstall(
 		Version:  artifact.Asset.GetVersion(),
 		Kind:     string(artifact.Kind),
 		Asset:    artifact.Asset.GetName(),
-		Digest:   map[string]string{"sha256": digest},
-		Verified: verified,
+		OS:       assetPlatform(artifact.Asset).os,
+		Arch:     assetPlatform(artifact.Asset).arch,
+		Digest:   map[string]string{algorithmSHA256: digest},
+		Verified: kept != nil,
 	}
 
 	switch artifact.Kind {
@@ -735,11 +744,188 @@ func (di *defaultImplementation) RecordInstall(
 		record.PackageFormat = artifact.PackageFormat
 	}
 
+	// Hash the file as it landed in the system: it is what a later install
+	// of the same version checks. For an archive it is not the artifact
+	// that was verified but the file extracted from it.
+	// A file that cannot be read is recorded without it: a later install
+	// then has nothing to check it against, and says so.
+	if record.BinPath != "" {
+		installed, err := fileDigest(record.BinPath)
+		if err != nil {
+			logrus.Debugf("not recording the digest of %s: %v", record.BinPath, err)
+		} else {
+			record.FileDigest = map[string]string{algorithmSHA256: installed}
+		}
+	}
+
+	// The results of the verification take the place of those of a previous
+	// installation, which are about another artifact. Without new ones the
+	// old go all the same.
+	if kept != nil {
+		if err := kept.commit(); err != nil {
+			return err
+		}
+		record.Verification = kept.reference()
+	} else if previous := inv.Get(record.Key()); previous != nil {
+		removeVerification(inv, previous)
+	}
+
 	inv.Add(record)
 	if err := inv.Save(); err != nil {
 		return fmt.Errorf("saving install inventory: %w", err)
 	}
 	return nil
+}
+
+// platform is the operating system and architecture of a release asset.
+type platform struct{ os, arch string }
+
+// assetPlatform returns the platform of an asset, empty when the release
+// does not tell.
+func assetPlatform(asset github.AssetDataProvider) platform {
+	if a, ok := asset.(*github.Asset); ok && a != nil {
+		return platform{os: a.Os, arch: a.Arch}
+	}
+	return platform{}
+}
+
+// algorithmSHA256 keys the digests the inventory records.
+const algorithmSHA256 = "sha256"
+
+// verificationsDir is the directory, next to the inventory, where the results
+// of the verification of each installed artifact are kept.
+const verificationsDir = "verifications"
+
+// pendingSuffix marks the results of a verification that are kept but not
+// yet part of an installation's record.
+const pendingSuffix = ".pending"
+
+// KeptVerification is the results of the verification of an artifact, kept
+// before the artifact is installed. Until the installation is recorded they
+// sit beside the results of the installation they would replace, which stay
+// as they are if the artifact does not get installed.
+type KeptVerification struct {
+	// path is where the results end up, relative to the inventory, pending
+	// where they sit until then and final where they go.
+	path, pending, final string
+	digest               map[string]string
+}
+
+// Discard removes results that will not be part of an installation's record:
+// the artifact was not installed. It does nothing to results that already
+// are.
+func (k *KeptVerification) Discard() {
+	if k == nil || k.pending == "" {
+		return
+	}
+	if err := os.Remove(k.pending); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logrus.Debugf("removing verification results %s: %v", k.pending, err)
+	}
+	k.pending = ""
+}
+
+// commit puts the results in place, over those of a previous installation.
+func (k *KeptVerification) commit() error {
+	if k.pending == "" {
+		return errors.New("verification results were discarded")
+	}
+	if err := os.Rename(k.pending, k.final); err != nil {
+		return fmt.Errorf("putting verification results in place: %w", err)
+	}
+	k.pending = ""
+	return nil
+}
+
+// reference returns what a record says of the results.
+func (k *KeptVerification) reference() *inventory.Verification {
+	return &inventory.Verification{Path: k.path, Digest: k.digest}
+}
+
+// KeepVerification writes the results of the verification an artifact passed
+// next to the inventory, as an attestation of the results that carries the
+// evidence they were reached on. It is called before the artifact is
+// installed: what cannot be kept track of is not installed.
+//
+// The attestation is not signed. It is a record for drop itself, of what it
+// verified and on what: what makes the evidence in it worth anything are
+// the signatures of the attestations it carries, which are checked again
+// whenever the results are used.
+func (di *defaultImplementation) KeepVerification(
+	_ *GetOptions, artifact *InstallArtifact, results *papi.ResultSet,
+) (*KeptVerification, error) {
+	if results == nil {
+		return nil, errors.New("no verification results to keep")
+	}
+	inv, err := di.openInventory()
+	if err != nil {
+		return nil, err
+	}
+	dir := inv.Dir()
+	if dir == "" {
+		return nil, errors.New("inventory is not bound to a file")
+	}
+	rel := filepath.Join(
+		verificationsDir, pathSegment(artifact.Asset.GetHost()), pathSegment(artifact.Asset.GetOrg()),
+		pathSegment(artifact.Asset.GetRepo()), pathSegment(installableName(artifact))+".intoto.json",
+	)
+	kept := &KeptVerification{
+		path:  filepath.ToSlash(rel),
+		final: filepath.Join(dir, rel),
+	}
+	kept.pending = kept.final + pendingSuffix
+
+	if err := os.MkdirAll(filepath.Dir(kept.final), 0o750); err != nil {
+		return nil, fmt.Errorf("creating verifications directory: %w", err)
+	}
+	if err := attest.New().AttestToFile(kept.pending, results, attest.WithFormat(DefaultAttestationFormat)); err != nil {
+		_ = os.Remove(kept.pending) //nolint:errcheck
+		return nil, fmt.Errorf("writing verification results: %w", err)
+	}
+	digest, err := fileDigest(kept.pending)
+	if err != nil {
+		_ = os.Remove(kept.pending) //nolint:errcheck
+		return nil, err
+	}
+	kept.digest = map[string]string{algorithmSHA256: digest}
+	return kept, nil
+}
+
+// removeVerification deletes the verification results kept for a record, if
+// any. Failing to is not an error worth stopping for: the file is left
+// behind and overwritten by the next installation of the app.
+func removeVerification(inv *inventory.Inventory, record *inventory.Record) {
+	if record.Verification == nil || record.Verification.Path == "" || inv.Dir() == "" {
+		return
+	}
+	path := verificationPath(inv, record)
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logrus.Debugf("removing verification results %s: %v", path, err)
+	}
+}
+
+// verificationPath returns the path of the verification results a record
+// points to, empty when it points to none or outside of where they are kept.
+func verificationPath(inv *inventory.Inventory, record *inventory.Record) string {
+	if record.Verification == nil || record.Verification.Path == "" || inv.Dir() == "" {
+		return ""
+	}
+	rel := filepath.FromSlash(record.Verification.Path)
+	if !filepath.IsLocal(rel) || !strings.HasPrefix(filepath.ToSlash(filepath.Clean(rel)), verificationsDir+"/") {
+		return ""
+	}
+	return filepath.Join(inv.Dir(), rel)
+}
+
+// pathSegment makes a name safe to use as one element of a file path.
+func pathSegment(name string) string {
+	name = strings.NewReplacer("/", "_", `\`, "_", ":", "_").Replace(name)
+	if name == "" || name == "." || name == ".." {
+		return "_"
+	}
+	return name
 }
 
 // openInventory loads the install inventory from its configured location.
@@ -757,9 +943,22 @@ func (di *defaultImplementation) openInventory() (*inventory.Inventory, error) {
 	return inv, nil
 }
 
+// installedError is how selecting what to install ends when the version
+// being installed is already installed and the installed file is the one
+// that was installed. It carries the record of that installation, for the
+// caller to verify it again (see Dropper.verifyInstalled). It is errUpToDate.
+type installedError struct {
+	record *inventory.Record
+}
+
+func (e *installedError) Error() string { return errUpToDate.Error() }
+func (e *installedError) Unwrap() error { return errUpToDate }
+
 // previousInstall looks up the inventory record of the app about to be
-// installed and applies it to the options (see applyPreviousInstall).
-func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.RepoDataProvider, name string) error {
+// installed, at the version the release resolved to, and applies it to the
+// options (see applyPreviousInstall). When that version is already installed
+// it answers an installedError with the record.
+func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.RepoDataProvider, name, version string) error {
 	inv, err := di.openInventory()
 	if err != nil {
 		return err
@@ -767,21 +966,47 @@ func (di *defaultImplementation) previousInstall(opts *GetOptions, spec github.R
 	key := (&inventory.Record{
 		Host: spec.GetHost(), Org: spec.GetOrg(), Repo: spec.GetRepo(), Name: name,
 	}).Key()
-	return applyPreviousInstall(opts, inv.Get(key))
+	record := inv.Get(key)
+	err = applyPreviousInstall(opts, record, version)
+	if errors.Is(err, errUpToDate) {
+		return &installedError{record: record}
+	}
+	return err
 }
 
 // applyPreviousInstall handles the inventory record of an app that is being
-// installed again. Unless reinstalling was requested, an existing record is
-// an error. When it was, the record is kept to clean up after the new
-// installation and its choices (artifact kind and archive entry) become the
-// defaults, so the app is reinstalled the way it was unless the caller
+// installed again, at the given version.
+//
+// Unless reinstalling was requested, what happens depends on what is
+// recorded as installed:
+//
+//   - Another version: ErrAlreadyInstalled. Upgrading is not what install
+//     does.
+//   - The same version, and the installed file is the one that was
+//     installed: errUpToDate, there is nothing to do.
+//   - The same version, and the file is missing or is another:
+//     ErrInstallModified. Something changed it, which is for the user to
+//     look at and not for an install to paper over.
+//   - The same version, and the record has nothing to check the file
+//     against (a package, or an archive recorded before the digest of the
+//     extracted file was kept): errUpToDate as well.
+//
+// When reinstalling was requested, the record is kept to clean up after the
+// new installation and its choices (artifact kind and archive entry) become
+// the defaults, so the app is reinstalled the way it was unless the caller
 // picked another type.
-func applyPreviousInstall(opts *GetOptions, record *inventory.Record) error {
+func applyPreviousInstall(opts *GetOptions, record *inventory.Record, version string) error {
 	if record == nil {
 		return nil
 	}
 	if !opts.Reinstall {
-		return fmt.Errorf("%s %s is %w", record.Name, record.Version, ErrAlreadyInstalled)
+		if version == "" || record.Version != version {
+			return fmt.Errorf("%s %s is %w", record.Name, record.Version, ErrAlreadyInstalled)
+		}
+		if err := checkInstalled(record); err != nil {
+			return err
+		}
+		return errUpToDate
 	}
 	opts.previous = record
 	if opts.DownloadType != "" {
@@ -797,6 +1022,33 @@ func applyPreviousInstall(opts *GetOptions, record *inventory.Record) error {
 		if opts.ArchiveEntry == "" {
 			opts.ArchiveEntry = record.ArchiveEntry
 		}
+	}
+	return nil
+}
+
+// checkInstalled checks the file a record says is installed against the
+// digest the record keeps of it. A record with nothing to check against
+// passes.
+func checkInstalled(record *inventory.Record) error {
+	expected := record.InstalledDigest()[algorithmSHA256]
+	if expected == "" {
+		return nil
+	}
+	actual, err := fileDigest(record.BinPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf(
+				"%s %s is recorded as installed but %s is missing: %w",
+				record.Name, record.Version, record.BinPath, ErrInstallModified,
+			)
+		}
+		return fmt.Errorf("checking installed %s: %w", record.Name, err)
+	}
+	if actual != expected {
+		return fmt.Errorf(
+			"%s %s is installed but %s is not the file that was installed: %w",
+			record.Name, record.Version, record.BinPath, ErrInstallModified,
+		)
 	}
 	return nil
 }

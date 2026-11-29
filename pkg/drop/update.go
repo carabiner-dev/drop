@@ -148,10 +148,17 @@ func (dropper *Dropper) latestReleaseVersion(record *inventory.Record) (string, 
 // updateInstallOptions builds the install options to update an app, honoring
 // the choices recorded when it was installed: the artifact kind, the binary
 // location, the file picked from an archive and the verification stance.
+//
+// An app that was installed verified is updated verified, or not at all. One
+// that was installed without verification is not held to that, but is not
+// kept from it either: the new release is verified when policies are
+// published for it by now, and installed without verification when there
+// still are none.
 func updateInstallOptions(record *inventory.Record) []FuncGetOption {
 	options := []FuncGetOption{
 		WithReinstall(true),
-		WithVerifyDownloads(record.Verified),
+		WithVerifyDownloads(true),
+		WithVerifyWhenPossible(!record.Verified),
 	}
 	switch record.Kind {
 	case string(ArtifactBinary):

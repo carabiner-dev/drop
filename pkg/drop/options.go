@@ -84,6 +84,14 @@ type GetOptions struct {
 	// thing for repos.
 	SkipVerification bool
 
+	// VerifyWhenPossible verifies the artifact when verification policies
+	// are published for it and installs it without verification when there
+	// are none, or none of them applies to it, instead of refusing to. An
+	// artifact that policies apply to and fails them is still refused. It
+	// is how an app that was installed without verification is updated:
+	// with whatever the release offers by then.
+	VerifyWhenPossible bool
+
 	// DownloadType is "a","b" or "p" and determines which download we do
 	DownloadType string
 
@@ -270,6 +278,19 @@ func WithTransferTimeOut(seconds int) FuncGetOption {
 func WithVerifyDownloads(verify bool) FuncGetOption {
 	return func(o *GetOptions) error {
 		o.SkipVerification = !verify
+		return nil
+	}
+}
+
+// WithVerifyWhenPossible verifies the artifact when policies are published
+// for it and lets it through without verification when there are none (see
+// GetOptions.VerifyWhenPossible).
+func WithVerifyWhenPossible(when bool) FuncGetOption {
+	return func(o *GetOptions) error {
+		o.VerifyWhenPossible = when
+		if when {
+			o.SkipVerification = false
+		}
 		return nil
 	}
 }
