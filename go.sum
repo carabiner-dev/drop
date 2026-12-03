@@ -157,8 +157,8 @@ github.com/charmbracelet/bubbletea v1.3.6 h1:VkHIxPJQeDt0aFJIsVxw8BQdh/F/L2KKZGs
 github.com/charmbracelet/bubbletea v1.3.6/go.mod h1:oQD9VCRQFF8KplacJLo28/jofOI2ToOfGYeFgBBxHOc=
 github.com/charmbracelet/colorprofile v0.2.3-0.20250311203215-f60798e515dc h1:4pZI35227imm7yK2bGPcfpFEmuY1gc2YSTShr4iJBfs=
 github.com/charmbracelet/colorprofile v0.2.3-0.20250311203215-f60798e515dc/go.mod h1:X4/0JoqgTIPSFcRA/P6INZzIuyqdFY5rm8tb41s9okk=
-github.com/charmbracelet/huh v1.0.0 h1:wOnedH8G4qzJbmhftTqrpppyqHakl/zbbNdXIWJyIxw=
-github.com/charmbracelet/huh v1.0.0/go.mod h1:5YVc+SlZ1IhQALxRPpkGwwEKftN/+OlJlnJYlDRFqN4=
+github.com/charmbracelet/huh v1.0.1 h1:kZHHIIJbKXQhcbmPnmbrtUjv97C0ftO84JrIu0DIvAU=
+github.com/charmbracelet/huh v1.0.1/go.mod h1:E2KugbGe3jh4FFR1KYIobDzod3ziM84gfg3djqu4Lhk=
 github.com/charmbracelet/lipgloss v1.1.0 h1:vYXsiLHVkK7fp74RkV7b2kq9+zDLoEU4MZoFqR/noCY=
 github.com/charmbracelet/lipgloss v1.1.0/go.mod h1:/6Q8FR2o+kj8rz4Dq0zQc3vYf7X+B0binUUBwA0aL30=
 github.com/charmbracelet/x/ansi v0.9.3 h1:BXt5DHS/MKF+LjuK4huWrC6NCvHtexww7dMayh6GXd0=
@@ -527,8 +527,8 @@ github.com/policylabs/collector v0.4.3-0.20261128205211-7d5dc29279fa h1:WZdCU09m
 github.com/policylabs/collector v0.4.3-0.20261128205211-7d5dc29279fa/go.mod h1:t7NIJ+sZ/AuEoTKcxCcbFJFKdyuPQzSOZ/cRhiiCDgI=
 github.com/policylabs/policy v0.6.1-0.20261128220720-d0d18f883740 h1:dahXNMTjrH4YpJBVQWbMf+LFOFhlUZyZuOK6fOrBIg4=
 github.com/policylabs/policy v0.6.1-0.20261128220720-d0d18f883740/go.mod h1:P3+bKEKOF0zKzxqI3uRYwmHiWr/zqnrnpefpAuzec7k=
-github.com/policylabs/predicates v0.6.0 h1:PgM9/8X8p/i4+Mr+VkijTb2ukeykrHmmjBnk1GuSq+M=
-github.com/policylabs/predicates v0.6.0/go.mod h1:g3sbkSBMWlEK8CPVFiUzSOfUoHWKLFYHr7xugF77Z60=
+github.com/policylabs/predicates v0.6.1 h1:hMb1mO/LMnPrTwWHgUYu9v9q2fFLpjZWFdK+CVH+2Ac=
+github.com/policylabs/predicates v0.6.1/go.mod h1:F0mdR6Udiv+643Iz/QNdn4nIN3Ek1SnZSkfG4rqTiQQ=
 github.com/policylabs/signer v0.7.0 h1:rTC0QKmsPWzxLk22bI1NSj5iQkbRmkPKNyyL5MH5hNQ=
 github.com/policylabs/signer v0.7.0/go.mod h1:DNZywc5CMxCBjUzN6lg5o2GCcYZx70QtglhC+VcNW4w=
 github.com/protobom/cel v0.1.5 h1:WjlH+jXAGRCdTF7FLf5Ic07kw3QiFFL6GXiqz1dbDls=
@@ -624,8 +624,8 @@ github.com/transparency-dev/formats v0.1.1 h1:4bVHJc+KdBgpA1OJD1yjI+g0i5Z1graCpp
 github.com/transparency-dev/formats v0.1.1/go.mod h1:qtZ8goRuJ8FTBG9c9+Bj0rn2rUG7eG/AUTkr+Aw3jFw=
 github.com/transparency-dev/merkle v0.0.2 h1:Q9nBoQcZcgPamMkGn7ghV8XiTZ/kRxn1yCG81+twTK4=
 github.com/transparency-dev/merkle v0.0.2/go.mod h1:pqSy+OXefQ1EDUVmAJ8MUhHB9TXGuzVAT58PqBoHz1A=
-github.com/ulikunitz/xz v0.5.17 h1:flR0y/x1hgM8EGV1AW3Xll6T413G0glV8UfBwR617V4=
-github.com/ulikunitz/xz v0.5.17/go.mod h1:H9Rt/W6/Qj27PGauhQc6nfCDy7vHpzsOThBSaYDoEhw=
+github.com/ulikunitz/xz v0.5.18 h1:N5hrSL8tezzRkkJpxFtrPuyyHI18rRDtjN/lbDhuKT0=
+github.com/ulikunitz/xz v0.5.18/go.mod h1:H9Rt/W6/Qj27PGauhQc6nfCDy7vHpzsOThBSaYDoEhw=
 github.com/xanzy/ssh-agent v0.3.3 h1:+/15pJfg/RsTxqYcX6fHqOXZwwMP+2VyYWJeWM2qQFM=
 github.com/xanzy/ssh-agent v0.3.3/go.mod h1:6dzNDKs0J9rVPHPhaGCukekBHKqfl+L3KghI1Bc68Uw=
 github.com/xeipuuv/gojsonpointer v0.0.0-20190905194746-02993c407bfb h1:zGWFAtiMcyryUHoUjUJX0/lt1H2+i2Ka2n+D3DImSNo=
