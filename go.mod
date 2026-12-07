@@ -6,26 +6,26 @@ require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/carabiner-dev/hasher v0.3.0
 	github.com/carabiner-dev/termtable v1.1.1
-	github.com/charmbracelet/huh v1.0.0
+	github.com/charmbracelet/huh v1.0.1
 	github.com/fatih/color v1.19.0
 	github.com/go-git/go-billy/v5 v5.9.2
-	github.com/go-git/go-git/v5 v5.19.3
+	github.com/go-git/go-git/v5 v5.19.4
 	github.com/google/go-github/v60 v60.0.0
 	github.com/in-toto/attestation v1.2.0
 	github.com/klauspost/compress v1.20.5
 	github.com/mattn/go-isatty v0.0.24
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c
 	github.com/policylabs/ampel v1.5.1-0.20261128225423-9ab7b6f201ac
-	github.com/policylabs/attestation v0.3.1-0.20261128004528-b7a004636137
+	github.com/policylabs/attestation v0.3.1
 	github.com/policylabs/collector v0.4.3-0.20261128205211-7d5dc29279fa
-	github.com/policylabs/policy v0.6.1-0.20261128220720-d0d18f883740
-	github.com/policylabs/predicates v0.6.0
+	github.com/policylabs/policy v0.6.1-0.20261202205008-3ff625e4e4d9
+	github.com/policylabs/predicates v0.6.2
 	github.com/policylabs/signer v0.7.0
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	github.com/stretchr/testify v1.12.1
-	github.com/ulikunitz/xz v0.5.17
+	github.com/ulikunitz/xz v0.5.18
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/protobuf v1.36.12
 	sigs.k8s.io/release-utils v0.12.5
@@ -201,7 +201,7 @@ require (
 	github.com/ossf/osv-schema/bindings/go v0.0.0-20260730052020-9509daabeece // indirect
 	github.com/package-url/packageurl-go v0.1.7 // indirect
 	github.com/pandatix/go-cvss v0.6.4 // indirect
-	github.com/pjbgf/sha1cd v0.7.0 // indirect
+	github.com/pjbgf/sha1cd v0.8.0 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/protobom/cel v0.1.5 // indirect
 	github.com/protobom/protobom v0.7.0 // indirect
