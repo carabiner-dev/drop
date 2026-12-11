@@ -18,7 +18,7 @@ require (
 	github.com/policylabs/ampel v1.5.1-0.20261128225423-9ab7b6f201ac
 	github.com/policylabs/attestation v0.3.1
 	github.com/policylabs/collector v0.4.3
-	github.com/policylabs/policy v0.6.1-0.20261202205008-3ff625e4e4d9
+	github.com/policylabs/policy v0.6.1
 	github.com/policylabs/predicates v0.6.2
 	github.com/policylabs/signer v0.7.0
 	github.com/sirupsen/logrus v1.10.2
