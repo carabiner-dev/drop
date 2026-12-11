@@ -5,7 +5,7 @@ go 1.26.5
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/carabiner-dev/hasher v0.3.0
-	github.com/carabiner-dev/termtable v1.1.1
+	github.com/carabiner-dev/termtable v1.1.2
 	github.com/charmbracelet/huh v1.0.1
 	github.com/fatih/color v1.19.0
 	github.com/go-git/go-billy/v5 v5.9.2
