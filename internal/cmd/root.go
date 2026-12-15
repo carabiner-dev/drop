@@ -186,6 +186,7 @@ func Execute() {
 	addRm(rootCmd)
 	addRequest(rootCmd)
 	rootCmd.AddCommand(version.WithFont("doom"))
+	installHelp(rootCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		logrus.Fatal(err)

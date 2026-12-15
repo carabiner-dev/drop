@@ -6,6 +6,7 @@ package cmd
 import (
 	"strings"
 
+	"github.com/carabiner-dev/command"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -26,12 +27,24 @@ type flagGroup struct {
 // command is enough.
 var commandGroups = map[*cobra.Command][]flagGroup{}
 
-// registerFlagGroups records the ordered group list for cmd and installs
-// the grouped usage template on it. Flags without a group render first,
-// under the regular "Flags:" heading.
+// registerFlagGroups records the ordered group list for cmd. Flags without
+// a group render first, under the regular "Flags:" heading.
 func registerFlagGroups(cmd *cobra.Command, groups ...flagGroup) {
 	commandGroups[cmd] = groups
-	cmd.SetUsageTemplate(groupedUsageTemplate)
+}
+
+// installHelp sets up the help of the command and of every command under
+// it: flags render under the headings of their groups, and only the
+// common ones show. Libraries adding flags, such as the signer options,
+// mark most of theirs as advanced; a help that leaves flags out ends with
+// a note that counts them, and --help-all shows them, all or those of one
+// group.
+//
+// The tiered help extends the usage template in place when it is
+// installed, so the template goes first.
+func installHelp(root *cobra.Command) {
+	root.SetUsageTemplate(groupedUsageTemplate)
+	command.InstallTieredHelp(root)
 }
 
 // groupFlags tags the named persistent flags of cmd with a group. Unknown
@@ -69,10 +82,8 @@ func tagFlag(f *pflag.Flag, group string) {
 // under "Flags:" followed by each registered group under its heading. Each
 // bucket is rendered by pflag so the columns match cobra's own output.
 func groupedFlagUsages(cmd *cobra.Command) string {
+	// A command with no groups renders all its flags under "Flags:"
 	groups := commandGroups[cmd]
-	if len(groups) == 0 {
-		return cmd.LocalFlags().FlagUsages()
-	}
 
 	buckets := make(map[string]*pflag.FlagSet, len(groups))
 	for _, g := range groups {
